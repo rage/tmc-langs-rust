@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["flate","gzip"],"trait":["Decode","DecodeV2","DecodedSize","Encode","EncodeV2"]};
