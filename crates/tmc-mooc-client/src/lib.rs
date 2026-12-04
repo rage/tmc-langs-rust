@@ -16,9 +16,9 @@ pub use self::{
     },
     error::{ConnectionFailure, MoocClientError, MoocClientResult, ResponseMeta},
     exercise::{
-        BrowserTestRuntime, BrowserTestSpec, ChapterLockingStatus, ExerciseChapter, ExerciseType,
-        ModelSolutionSpec, MoocDownloadFailure, PublicSpec, TMC_SERVICE_SLUG, TmcExerciseSlide,
-        TmcExerciseTask,
+        BrowserExercises, BrowserTestRuntime, BrowserTestSpec, ChapterLock, ChapterLockingStatus,
+        ExerciseChapter, ExerciseType, ModelSolutionSpec, MoocDownloadFailure, PrecedingChapter,
+        PublicSpec, TMC_SERVICE_SLUG, TmcExerciseSlide, TmcExerciseTask,
     },
     grading::{GradingTestResult, GradingTestRun, GradingTestRunStatus},
 };
@@ -354,10 +354,14 @@ impl MoocClient {
     /// There is no `exercises/{id}/download` route; the archive lives at the
     /// editor task public spec's `stub_download_url`. Returns
     /// [`MoocClientError::NoDownloadableExerciseTask`] for a browser-only exercise
-    /// with no editor task.
-    pub fn download_exercise(&self, exercise: Uuid) -> MoocClientResult<Bytes> {
+    /// unless `browser_exercises` allows it.
+    pub fn download_exercise(
+        &self,
+        exercise: Uuid,
+        browser_exercises: BrowserExercises,
+    ) -> MoocClientResult<Bytes> {
         let slide = self.exercise(exercise)?;
-        let (_, download_url) = slide.require_editor_download()?;
+        let (_, download_url) = slide.require_editor_download(browser_exercises)?;
         let url = Url::parse(download_url)
             .map_err(|err| MoocClientError::UrlParse(download_url.to_string(), err))
             .map_err(Box::new)?;
@@ -368,14 +372,16 @@ impl MoocClient {
     ///
     /// A native client stores only the exercise id, so this fetches the slide to
     /// resolve its editor task and submits to it. Returns
-    /// [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise.
+    /// [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise unless
+    /// `browser_exercises` allows it.
     pub fn submit_exercise(
         &self,
         exercise_id: Uuid,
         archive: &Path,
+        browser_exercises: BrowserExercises,
     ) -> MoocClientResult<ExerciseTaskSubmissionResult> {
         let slide = self.exercise(exercise_id)?;
-        let task_id = submittable_task_id(&slide)?;
+        let task_id = submittable_task_id(&slide, browser_exercises)?;
         let mut result = self.submit(exercise_id, slide.slide_id, task_id, archive)?;
         result.exercise_page_url = slide.page_url;
         Ok(result)
@@ -468,15 +474,17 @@ impl MoocClient {
     ///
     /// Unlike a submit, it uses no try and is accepted after the deadline and when out of tries.
     /// A [`api::SnapshotPurpose::Paste`] is rate limited ([`RATE_LIMITED_MESSAGE_KEY`]). Returns
-    /// [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise.
+    /// [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise unless
+    /// `browser_exercises` allows it.
     pub fn store_snapshot(
         &self,
         exercise_id: Uuid,
         archive: &Path,
         purpose: api::SnapshotPurpose,
+        browser_exercises: BrowserExercises,
     ) -> MoocClientResult<Uuid> {
         let slide = self.exercise(exercise_id)?;
-        let task_id = submittable_task_id(&slide)?;
+        let task_id = submittable_task_id(&slide, browser_exercises)?;
         let files = [(SUBMISSION_ARCHIVE_FILE_NAME, archive)];
         let store = |uploaded: &[api::AnswerFile]| {
             self.store_uploaded_snapshot(exercise_id, slide.slide_id, task_id, uploaded, purpose)
@@ -766,15 +774,18 @@ struct ApiErrorBody {
 }
 
 /// The task a native client answers on the slide.
-fn submittable_task_id(slide: &TmcExerciseSlide) -> MoocClientResult<Uuid> {
+fn submittable_task_id(
+    slide: &TmcExerciseSlide,
+    browser_exercises: BrowserExercises,
+) -> MoocClientResult<Uuid> {
     let exercise_id = slide.exercise_id;
-    if slide.has_several_editor_tasks() {
+    if slide.has_several_answerable_tasks(browser_exercises) {
         return Err(Box::new(MoocClientError::SeveralEditorTasks {
             exercise_id,
         }));
     }
     slide
-        .editor_task_id()
+        .editor_task_id(browser_exercises)
         .ok_or_else(|| Box::new(MoocClientError::NoSubmittableExerciseTask { exercise_id }))
 }
 
@@ -1841,8 +1852,15 @@ mod test {
         assert_eq!(slides.len(), 1);
         let spec = slides[0].tasks[0].public_spec.as_ref().unwrap();
         assert_eq!(spec.exercise_type(), &ExerciseType::Browser);
-        // browser exercises are not downloadable as a local project archive
-        assert!(spec.editor_stub_download_url().is_none());
+        assert!(
+            slides[0]
+                .editor_stub_download_url(BrowserExercises::Refuse)
+                .is_none()
+        );
+        assert_eq!(
+            slides[0].editor_stub_download_url(BrowserExercises::Allow),
+            Some("http://example.com/stub.tar.zst")
+        );
     }
 
     #[test]
@@ -1916,7 +1934,10 @@ mod test {
             .with_body_from_file("./tests/data/file")
             .create();
         let exercise = client
-            .download_exercise(Uuid::parse_str(exercise_id).unwrap())
+            .download_exercise(
+                Uuid::parse_str(exercise_id).unwrap(),
+                BrowserExercises::Refuse,
+            )
             .unwrap();
         assert_eq!(String::from_utf8(exercise.into()).unwrap(), "hello!");
     }
@@ -1959,7 +1980,10 @@ mod test {
             )
             .create();
         let err = client
-            .download_exercise(Uuid::parse_str(exercise_id).unwrap())
+            .download_exercise(
+                Uuid::parse_str(exercise_id).unwrap(),
+                BrowserExercises::Refuse,
+            )
             .unwrap_err();
         assert!(matches!(
             *err,
@@ -2255,7 +2279,10 @@ mod test {
             slides[0].tasks[0].task_id,
             Uuid::parse_str(task_id).unwrap()
         );
-        assert_eq!(slides[0].editor_checksum(), Some("abcd1234"));
+        assert_eq!(
+            slides[0].editor_checksum(BrowserExercises::Refuse),
+            Some("abcd1234")
+        );
         let public_spec = slides[0].tasks[0].public_spec.as_ref().unwrap();
         assert_eq!(public_spec.exercise_type(), &ExerciseType::Editor);
         assert_eq!(
@@ -2637,6 +2664,7 @@ mod test {
             .submit_exercise(
                 Uuid::parse_str(exercise_id).unwrap(),
                 Path::new("./tests/data/file"),
+                BrowserExercises::Refuse,
             )
             .unwrap();
     }
@@ -2682,12 +2710,122 @@ mod test {
             .submit_exercise(
                 Uuid::parse_str(exercise_id).unwrap(),
                 Path::new("./tests/data/file"),
+                BrowserExercises::Refuse,
             )
             .unwrap_err();
         assert!(matches!(
             *err,
             MoocClientError::NoSubmittableExerciseTask { .. }
         ));
+    }
+
+    /// Mounts a slide whose only task is a browser task, with its stub served by `server`.
+    fn mock_browser_only_exercise(server: &mut Server, exercise_id: &str, task_id: &str) {
+        server
+            .mock(
+                "GET",
+                format!("/api/v0/exercise-services/client/exercises/{exercise_id}").as_str(),
+            )
+            .with_body(
+                serde_json::json!({
+                    "slide_id": SLIDE_ID,
+                    "exercise_id": exercise_id,
+                    "course_id": Uuid::new_v4(),
+                    "exercise_name": "browser",
+                    "exercise_order_number": 0,
+                    "tasks": [{
+                        "task_id": task_id,
+                        "order_number": 0,
+                        "assignment": [],
+                        "public_spec": {
+                            "type": "browser",
+                            "archive_name": "stub.tar.zst",
+                            "stub_download_url": format!("{}/files/stub.tar.zst", server.url()),
+                            "student_file_paths": ["src/main.py"],
+                            "checksum": "abcd1234",
+                            "browser_test": { "runtime": "python", "script": "" }
+                        },
+                        "model_solution_spec": null,
+                        "exercise_service_slug": "tmc"
+                    }],
+                })
+                .to_string(),
+            )
+            .create();
+    }
+
+    #[test]
+    fn submit_exercise_answers_the_browser_task_when_browser_exercises_are_allowed() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        let exercise_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
+        let task_id = "816ac03a-a713-4804-9ea6-3eb5e278ec2b";
+        mock_browser_only_exercise(&mut server, exercise_id, task_id);
+        server
+            .mock(
+                "POST",
+                format!("/api/v0/exercise-services/client/exercises/{exercise_id}/files").as_str(),
+            )
+            .with_body(
+                serde_json::json!({
+                    "data_files": [{
+                        "id": FILE_UPLOAD_ID,
+                        "name": "submission.tar.zst",
+                        "mime": ANSWER_ARCHIVE_MIME,
+                        "url": "http://example.com/archive.tar.zst",
+                    }]
+                })
+                .to_string(),
+            )
+            .create();
+        let submit = server
+            .mock(
+                "POST",
+                format!("/api/v0/exercise-services/client/exercises/{exercise_id}/submit").as_str(),
+            )
+            .match_body(Matcher::PartialJson(serde_json::json!({
+                "exercise_slide_id": SLIDE_ID,
+                "exercise_task_id": task_id,
+                "answer_kind": "file",
+                "data_files": [FILE_UPLOAD_ID],
+            })))
+            .with_body(
+                serde_json::json!({
+                    "task_submission_id": Uuid::new_v4(),
+                    "slide_submission_id": Uuid::new_v4(),
+                })
+                .to_string(),
+            )
+            .create();
+        client
+            .submit_exercise(
+                Uuid::parse_str(exercise_id).unwrap(),
+                Path::new("./tests/data/file"),
+                BrowserExercises::Allow,
+            )
+            .unwrap();
+        submit.assert();
+    }
+
+    #[test]
+    fn download_exercise_downloads_the_browser_stub_when_browser_exercises_are_allowed() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        let exercise_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
+        mock_browser_only_exercise(&mut server, exercise_id, &Uuid::new_v4().to_string());
+        server
+            .mock("GET", "/files/stub.tar.zst")
+            .with_body_from_file("./tests/data/file")
+            .create();
+        let exercise = client
+            .download_exercise(
+                Uuid::parse_str(exercise_id).unwrap(),
+                BrowserExercises::Allow,
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8(exercise.into()).unwrap(), "hello!");
     }
 
     #[test]
@@ -2878,6 +3016,7 @@ mod test {
                 Uuid::parse_str(EXERCISE_ID).unwrap(),
                 Path::new("./tests/data/file"),
                 api::SnapshotPurpose::Backup,
+                BrowserExercises::Refuse,
             )
             .unwrap();
 
@@ -2910,6 +3049,7 @@ mod test {
                 Uuid::parse_str(EXERCISE_ID).unwrap(),
                 Path::new("./tests/data/file"),
                 api::SnapshotPurpose::Paste,
+                BrowserExercises::Refuse,
             )
             .unwrap();
         upload.assert();

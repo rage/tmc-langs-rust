@@ -529,6 +529,7 @@ chapter: ExerciseChapter | null,
 /**
  * Why the exercise cannot be downloaded to work on in an editor: `browser-only` or
  * `several-editor-tasks`, the failure `download-or-update-course-exercises` would report.
+ * `--allow-browser-exercises` lets a `browser-only` one be downloaded and submitted anyway.
  * Absent when it can be downloaded, and from CLIs older than this field.
  */
 unsupported?: MoocDownloadFailure, }
@@ -542,9 +543,24 @@ chapter_number: number,
  * The user's status in the course's chapter locking; submissions are refused unless it is
  * `Unlocked`. `None` when the course does not lock chapters, or the host does not report it.
  */
-locking_status: ChapterLockingStatus | null, }
+locking_status: ChapterLockingStatus | null,
+/**
+ * Why the chapter's exercises take no submissions from the user, for telling them what opens
+ * it. Absent when the chapter takes submissions, when the course does not lock chapters, from
+ * a host that does not report it, and from CLIs older than this field. Exercises of a locked
+ * chapter can still be downloaded.
+ */
+lock?: ChapterLock, }
 
 export type ChapterLockingStatus = "Unlocked" | "CompletedAndLocked" | "NotUnlockedYet";
+
+export type ChapterLock = { "reason": "closed_by_teacher" } | { "reason": "locked_by_student" } | { "reason": "requires_previous_completed", chapter: PrecedingChapter | null, } | { "reason": "requires_points", chapter: PrecedingChapter, points_required: number, points_given: number, } | { "reason": "unrecognized" };
+
+export type PrecedingChapter = { id: string, name: string,
+/**
+ * The chapter's position in the course, from 1.
+ */
+chapter_number: number, }
 
 export type TmcExerciseTask = { task_id: string, order_number: number, assignment: unknown,
 /**

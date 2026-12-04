@@ -1515,6 +1515,7 @@ fn run_mooc_inner(
     auth: &tmc_langs::MoocAuth,
 ) -> Result<CliOutput> {
     let client_name = &mooc.client_name;
+    let browser_exercises = mooc::BrowserExercises::from(mooc.allow_browser_exercises);
 
     let output = match mooc.command {
         MoocCommand::Login | MoocCommand::LoggedIn | MoocCommand::Logout => {
@@ -1522,7 +1523,12 @@ fn run_mooc_inner(
         }
         MoocCommand::CheckExerciseUpdates => {
             let projects_dir = tmc_langs::get_projects_dir(client_name)?;
-            let updates = tmc_langs::check_mooc_exercise_updates(client, auth, &projects_dir)?;
+            let updates = tmc_langs::check_mooc_exercise_updates(
+                client,
+                auth,
+                &projects_dir,
+                browser_exercises,
+            )?;
             CliOutput::finished_with_data(
                 "checked exercise updates",
                 DataKind::MoocExerciseUpdates(updates),
@@ -1582,7 +1588,9 @@ fn run_mooc_inner(
             exercise_id,
             target,
         } => {
-            let exercise = auth.call(client, |c| c.download_exercise(exercise_id))?;
+            let exercise = auth.call(client, |c| {
+                c.download_exercise(exercise_id, browser_exercises)
+            })?;
             tmc_langs::extract_project(
                 Cursor::new(exercise),
                 &target,
@@ -1609,6 +1617,7 @@ fn run_mooc_inner(
                 &projects_dir,
                 &exercise_ids,
                 source,
+                browser_exercises,
             )?;
             CliOutput::finished_with_data(
                 "downloaded or updated exercises",
@@ -1640,7 +1649,9 @@ fn run_mooc_inner(
                 false,
             )?;
 
-            let result = auth.call(client, |c| c.submit_exercise(exercise_id, temp.path()))?;
+            let result = auth.call(client, |c| {
+                c.submit_exercise(exercise_id, temp.path(), browser_exercises)
+            })?;
             if dont_block {
                 CliOutput::finished_with_data(
                     "submitted exercise",
@@ -1680,7 +1691,12 @@ fn run_mooc_inner(
             // Separate calls so that a 401 on the idempotent share never stores the
             // snapshot twice.
             let snapshot_id = auth.call(client, |c| {
-                c.store_snapshot(exercise_id, temp.path(), mooc::api::SnapshotPurpose::Paste)
+                c.store_snapshot(
+                    exercise_id,
+                    temp.path(),
+                    mooc::api::SnapshotPurpose::Paste,
+                    browser_exercises,
+                )
             })?;
             let paste = auth.call(client, |c| c.share_submission(snapshot_id))?;
             CliOutput::finished_with_data("pasted exercise", DataKind::MoocPaste(paste))
@@ -1708,6 +1724,7 @@ fn run_mooc_inner(
                 &output_path,
                 submission_id,
                 save_old_state,
+                browser_exercises,
             )?;
             drop(output_guard);
             let message = match restore {
@@ -1732,12 +1749,14 @@ fn run_mooc_inner(
                 exercise_id,
                 &exercise_path,
                 save_old_state,
+                browser_exercises,
             )?;
             CliOutput::finished("reset exercise")
         }
         MoocCommand::UpdateExercises => {
             let projects_dir = tmc_langs::get_projects_dir(client_name)?;
-            let res = tmc_langs::update_mooc_exercises(client, auth, &projects_dir)?;
+            let res =
+                tmc_langs::update_mooc_exercises(client, auth, &projects_dir, browser_exercises)?;
             CliOutput::finished_with_data("updated exercises", DataKind::MoocExerciseDownload(res))
         }
     };
