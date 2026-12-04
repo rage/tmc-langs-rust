@@ -32,6 +32,7 @@ pub struct TmcExerciseSlide {
     pub chapter: Option<ExerciseChapter>,
     /// Why the exercise cannot be downloaded to work on in an editor: `browser-only` or
     /// `several-editor-tasks`, the failure `download-or-update-course-exercises` would report.
+    /// `--allow-browser-exercises` lets a `browser-only` one be downloaded and submitted anyway.
     /// Absent when it can be downloaded, and from CLIs older than this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
@@ -51,6 +52,11 @@ pub struct ExerciseChapter {
     /// `Unlocked`. `None` when the course does not lock chapters, or the host does not report it.
     #[serde(default)]
     pub locking_status: Option<ChapterLockingStatus>,
+    /// Why the chapter's exercises take no submissions from the user; they can still be downloaded.
+    /// Absent when they do, from a host that does not report it, and from CLIs older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-rs", ts(optional))]
+    pub lock: Option<ChapterLock>,
 }
 
 impl From<api::ExerciseChapter> for ExerciseChapter {
@@ -62,6 +68,76 @@ impl From<api::ExerciseChapter> for ExerciseChapter {
             locking_status: value
                 .locking_status
                 .and_then(ChapterLockingStatus::from_api),
+            lock: value.lock.map(Into::into),
+        }
+    }
+}
+
+/// Why a chapter takes no submissions from the user, tagged by `reason`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts-rs", derive(TS))]
+pub enum ChapterLock {
+    /// A teacher closed the chapter for the user; only a teacher can open it again.
+    ClosedByTeacher,
+    /// The user completed the chapter and locked it.
+    LockedByStudent,
+    /// Opens once the user completes and locks `chapter`. Absent `chapter` means no single chapter
+    /// opens it, as for the start of an additional module, which waits for the whole base module.
+    RequiresPreviousCompleted {
+        #[serde(default)]
+        chapter: Option<PrecedingChapter>,
+    },
+    /// Opens once the user has `points_required` points in `chapter`.
+    RequiresPoints {
+        chapter: PrecedingChapter,
+        points_required: f32,
+        points_given: f32,
+    },
+    /// A reason newer than this CLI. The chapter still takes no submissions.
+    Unrecognized,
+}
+
+impl From<api::ChapterLock> for ChapterLock {
+    fn from(value: api::ChapterLock) -> Self {
+        match value {
+            api::ChapterLock::ClosedByTeacher => Self::ClosedByTeacher,
+            api::ChapterLock::LockedByStudent => Self::LockedByStudent,
+            api::ChapterLock::RequiresPreviousCompleted { chapter } => {
+                Self::RequiresPreviousCompleted {
+                    chapter: chapter.map(Into::into),
+                }
+            }
+            api::ChapterLock::RequiresPoints {
+                chapter,
+                points_required,
+                points_given,
+            } => Self::RequiresPoints {
+                chapter: chapter.into(),
+                points_required,
+                points_given,
+            },
+            api::ChapterLock::Unrecognized => Self::Unrecognized,
+        }
+    }
+}
+
+/// The earlier chapter a locked chapter waits on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "ts-rs", derive(TS))]
+pub struct PrecedingChapter {
+    pub id: Uuid,
+    pub name: String,
+    /// The chapter's position in the course, from 1.
+    pub chapter_number: i32,
+}
+
+impl From<api::PrecedingChapter> for PrecedingChapter {
+    fn from(value: api::PrecedingChapter) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            chapter_number: value.chapter_number,
         }
     }
 }
@@ -91,22 +167,48 @@ impl ChapterLockingStatus {
     }
 }
 
+/// Whether a native client works on exercises whose slide has only a browser task. The teacher
+/// meant those for the course material; a student can opt in to doing them in an editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BrowserExercises {
+    #[default]
+    Refuse,
+    Allow,
+}
+
+impl From<bool> for BrowserExercises {
+    fn from(is_allowed: bool) -> Self {
+        if is_allowed {
+            Self::Allow
+        } else {
+            Self::Refuse
+        }
+    }
+}
+
 impl TmcExerciseSlide {
     /// The task id and stub archive URL an editor downloads the exercise with, or why it cannot
-    /// (`SeveralEditorTasks` or `BrowserOnly`), which [`Self::unsupported`] reports.
-    pub fn editor_download(&self) -> Result<(Uuid, &str), MoocDownloadFailure> {
-        if self.has_several_editor_tasks() {
+    /// (`SeveralEditorTasks` or `BrowserOnly`). With `BrowserExercises::Refuse` the failure is the
+    /// one [`Self::unsupported`] reports.
+    pub fn editor_download(
+        &self,
+        browser_exercises: BrowserExercises,
+    ) -> Result<(Uuid, &str), MoocDownloadFailure> {
+        if self.has_several_answerable_tasks(browser_exercises) {
             return Err(MoocDownloadFailure::SeveralEditorTasks);
         }
-        self.editor_task_id()
-            .zip(self.editor_stub_download_url())
+        self.editor_task(browser_exercises)
+            .and_then(|task| Some((task.task_id, task.public_spec.as_ref()?.stub_download_url())))
             .ok_or(MoocDownloadFailure::BrowserOnly)
     }
 
     /// [`Self::editor_download`], failing with the client error that names this exercise.
-    pub fn require_editor_download(&self) -> Result<(Uuid, &str), Box<MoocClientError>> {
+    pub fn require_editor_download(
+        &self,
+        browser_exercises: BrowserExercises,
+    ) -> Result<(Uuid, &str), Box<MoocClientError>> {
         let exercise_id = self.exercise_id;
-        self.editor_download().map_err(|failure| {
+        self.editor_download(browser_exercises).map_err(|failure| {
             Box::new(match failure {
                 MoocDownloadFailure::SeveralEditorTasks => {
                     MoocClientError::SeveralEditorTasks { exercise_id }
@@ -116,40 +218,56 @@ impl TmcExerciseSlide {
         })
     }
 
-    /// Stub archive download URL for this slide's first editor task, if any.
-    /// `None` for browser exercises, which expose no downloadable archive.
-    pub fn editor_stub_download_url(&self) -> Option<&str> {
-        self.editor_task()
+    /// Stub archive download URL of the task an editor works on, if any.
+    pub fn editor_stub_download_url(&self, browser_exercises: BrowserExercises) -> Option<&str> {
+        self.editor_task(browser_exercises)
             .and_then(|task| task.public_spec.as_ref())
-            .and_then(PublicSpec::editor_stub_download_url)
+            .map(PublicSpec::stub_download_url)
     }
 
-    /// Task id of this slide's first editor task (the submit target), if any.
-    pub fn editor_task_id(&self) -> Option<Uuid> {
-        self.editor_task().map(|task| task.task_id)
+    /// Id of the task an editor works on (the submit target), if any.
+    pub fn editor_task_id(&self, browser_exercises: BrowserExercises) -> Option<Uuid> {
+        self.editor_task(browser_exercises).map(|task| task.task_id)
     }
 
-    /// Whether the slide has more than one editor task. A submission answers one task, so such
-    /// a slide can only be answered in the course material.
-    pub fn has_several_editor_tasks(&self) -> bool {
-        self.editor_tasks().nth(1).is_some()
+    /// Whether the slide has more than one editor task, or, with `BrowserExercises::Allow`, no
+    /// editor task and more than one browser task. A submission answers one task, so such a slide
+    /// can only be answered in the course material.
+    pub fn has_several_answerable_tasks(&self, browser_exercises: BrowserExercises) -> bool {
+        let several = |exercise_type| self.tasks_of_type(exercise_type).nth(1).is_some();
+        several(ExerciseType::Editor)
+            || (browser_exercises == BrowserExercises::Allow
+                && self.tasks_of_type(ExerciseType::Editor).next().is_none()
+                && several(ExerciseType::Browser))
     }
 
-    /// Checksum of this slide's first editor task, if any; compared with the
-    /// stored one to detect an out-of-date local exercise.
-    pub fn editor_checksum(&self) -> Option<&str> {
-        self.editor_task().and_then(|task| task.checksum.as_deref())
+    /// Checksum of the task an editor works on, if any; compared with the stored one to detect an
+    /// out-of-date local exercise.
+    pub fn editor_checksum(&self, browser_exercises: BrowserExercises) -> Option<&str> {
+        self.editor_task(browser_exercises)
+            .and_then(|task| task.checksum.as_deref())
     }
 
-    /// This slide's first editor task, the one a native client works on. Browser tasks do not count.
-    fn editor_task(&self) -> Option<&TmcExerciseTask> {
-        self.editor_tasks().next()
+    /// The task a native client works on: the slide's first editor task, else with
+    /// `BrowserExercises::Allow` its only browser task.
+    fn editor_task(&self, browser_exercises: BrowserExercises) -> Option<&TmcExerciseTask> {
+        self.tasks_of_type(ExerciseType::Editor).next().or_else(|| {
+            if browser_exercises == BrowserExercises::Refuse {
+                return None;
+            }
+            let mut browser_tasks = self.tasks_of_type(ExerciseType::Browser);
+            browser_tasks
+                .next()
+                .filter(|_| browser_tasks.next().is_none())
+        })
     }
 
-    fn editor_tasks(&self) -> impl Iterator<Item = &TmcExerciseTask> {
-        self.tasks
-            .iter()
-            .filter(|task| task.public_spec.as_ref().is_some_and(PublicSpec::is_editor))
+    fn tasks_of_type(&self, exercise_type: ExerciseType) -> impl Iterator<Item = &TmcExerciseTask> {
+        self.tasks.iter().filter(move |task| {
+            task.public_spec
+                .as_ref()
+                .is_some_and(|spec| spec.exercise_type == exercise_type)
+        })
     }
 }
 
@@ -173,7 +291,7 @@ impl TryFrom<api::ExerciseSlide> for TmcExerciseSlide {
             chapter: value.chapter.map(Into::into),
             unsupported: None,
         };
-        slide.unsupported = slide.editor_download().err();
+        slide.unsupported = slide.editor_download(BrowserExercises::Refuse).err();
         Ok(slide)
     }
 }
@@ -189,7 +307,7 @@ pub enum MoocDownloadFailure {
     ClosedChapter,
     /// It is answered in the browser and has no project to download.
     BrowserOnly,
-    /// Its slide has more than one editor task; it is answered in the course material.
+    /// Its slide has more than one task to answer; it is answered in the course material.
     SeveralEditorTasks,
     /// courses.mooc.fi's file store has no files for it.
     FileMissing,
@@ -362,18 +480,6 @@ impl PublicSpec {
 
     pub fn stub_download_url(&self) -> &str {
         &self.stub_download_url
-    }
-
-    pub fn is_editor(&self) -> bool {
-        self.exercise_type == ExerciseType::Editor
-    }
-
-    /// Stub archive download URL; `None` for browser exercises, which have no project archive.
-    pub fn editor_stub_download_url(&self) -> Option<&str> {
-        match self.exercise_type {
-            ExerciseType::Editor => Some(&self.stub_download_url),
-            ExerciseType::Browser => None,
-        }
     }
 }
 
@@ -548,8 +654,103 @@ mod test {
         assert_eq!(slide.tasks[0].exercise_service_slug, "quizzes");
         assert!(slide.tasks[0].public_spec.is_none());
         assert!(slide.tasks[0].model_solution_spec.is_none());
-        assert_eq!(slide.editor_task_id(), None);
+        assert_eq!(slide.editor_task_id(BrowserExercises::Allow), None);
         assert_eq!(slide.unsupported, Some(MoocDownloadFailure::BrowserOnly));
+    }
+
+    /// The chapter as the host sends it, read into the CLI's type.
+    fn chapter_from_wire(lock: Option<serde_json::Value>) -> ExerciseChapter {
+        let mut chapter = serde_json::json!({
+            "id": Uuid::nil(),
+            "name": "Loops",
+            "chapter_number": 2,
+            "locking_status": "not_unlocked_yet",
+        });
+        if let Some(lock) = lock {
+            chapter["lock"] = lock;
+        }
+        serde_json::from_value::<api::ExerciseChapter>(chapter)
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn chapter_lock_reasons_are_read_from_the_wire() {
+        let preceding =
+            serde_json::json!({ "id": Uuid::nil(), "name": "Basics", "chapter_number": 1 });
+        let basics = PrecedingChapter {
+            id: Uuid::nil(),
+            name: "Basics".to_string(),
+            chapter_number: 1,
+        };
+        let cases = [
+            (
+                serde_json::json!({ "reason": "closed_by_teacher" }),
+                ChapterLock::ClosedByTeacher,
+            ),
+            (
+                serde_json::json!({ "reason": "locked_by_student" }),
+                ChapterLock::LockedByStudent,
+            ),
+            (
+                serde_json::json!({ "reason": "requires_previous_completed", "chapter": preceding }),
+                ChapterLock::RequiresPreviousCompleted {
+                    chapter: Some(basics.clone()),
+                },
+            ),
+            (
+                serde_json::json!({ "reason": "requires_previous_completed" }),
+                ChapterLock::RequiresPreviousCompleted { chapter: None },
+            ),
+            (
+                serde_json::json!({
+                    "reason": "requires_points",
+                    "chapter": preceding,
+                    "points_required": 5.0,
+                    "points_given": 2.5,
+                }),
+                ChapterLock::RequiresPoints {
+                    chapter: basics,
+                    points_required: 5.0,
+                    points_given: 2.5,
+                },
+            ),
+            (
+                serde_json::json!({ "reason": "some_future_reason", "x": 1 }),
+                ChapterLock::Unrecognized,
+            ),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(chapter_from_wire(Some(wire)).lock, Some(expected));
+        }
+        assert_eq!(chapter_from_wire(None).lock, None);
+    }
+
+    /// The CLI's stdout shape, which the extension's schema validates.
+    #[test]
+    fn chapter_lock_is_written_tagged_by_reason() {
+        let chapter = chapter_from_wire(Some(serde_json::json!({
+            "reason": "requires_points",
+            "chapter": { "id": Uuid::nil(), "name": "Basics", "chapter_number": 1 },
+            "points_required": 5.0,
+            "points_given": 2.5,
+        })));
+        assert_eq!(
+            serde_json::to_value(&chapter).unwrap()["lock"],
+            serde_json::json!({
+                "reason": "requires_points",
+                "chapter": { "id": Uuid::nil(), "name": "Basics", "chapter_number": 1 },
+                "points_required": 5.0,
+                "points_given": 2.5,
+            })
+        );
+        let unknown = chapter_from_wire(Some(serde_json::json!({ "reason": "new" })));
+        assert_eq!(
+            serde_json::to_value(&unknown).unwrap()["lock"],
+            serde_json::json!({ "reason": "unrecognized" })
+        );
+        let open = serde_json::to_value(chapter_from_wire(None)).unwrap();
+        assert!(open.get("lock").is_none());
     }
 
     #[test]
@@ -610,10 +811,101 @@ mod test {
         }))
         .unwrap();
         let slide: TmcExerciseSlide = slide.try_into().unwrap();
-        assert!(slide.has_several_editor_tasks());
+        assert!(slide.has_several_answerable_tasks(BrowserExercises::Refuse));
         assert_eq!(
             slide.unsupported,
             Some(MoocDownloadFailure::SeveralEditorTasks)
+        );
+    }
+
+    fn tmc_task(task_id: Uuid, exercise_type: &str) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": task_id,
+            "order_number": 0,
+            "assignment": [],
+            "public_spec": {
+                "type": exercise_type,
+                "archive_name": "stub.tar.zst",
+                "stub_download_url": format!("http://example.com/{task_id}.tar.zst"),
+                "student_file_paths": [],
+                "checksum": format!("sum-{task_id}")
+            },
+            "model_solution_spec": null,
+            "exercise_service_slug": "tmc"
+        })
+    }
+
+    fn slide_with_tasks(tasks: Vec<serde_json::Value>) -> TmcExerciseSlide {
+        let slide: api::ExerciseSlide = serde_json::from_value(serde_json::json!({
+            "slide_id": Uuid::new_v4(),
+            "exercise_id": Uuid::new_v4(),
+            "course_id": Uuid::new_v4(),
+            "exercise_name": "slide",
+            "exercise_order_number": 0,
+            "deadline": null,
+            "tasks": tasks
+        }))
+        .unwrap();
+        slide.try_into().unwrap()
+    }
+
+    #[test]
+    fn a_browser_only_slide_is_downloadable_only_when_browser_exercises_are_allowed() {
+        let task_id = Uuid::new_v4();
+        let slide = slide_with_tasks(vec![tmc_task(task_id, "browser")]);
+        assert_eq!(slide.unsupported, Some(MoocDownloadFailure::BrowserOnly));
+        assert_eq!(
+            slide.editor_download(BrowserExercises::Refuse),
+            Err(MoocDownloadFailure::BrowserOnly)
+        );
+        let stub_url = format!("http://example.com/{task_id}.tar.zst");
+        assert_eq!(
+            slide.editor_download(BrowserExercises::Allow),
+            Ok((task_id, stub_url.as_str()))
+        );
+        assert_eq!(slide.editor_checksum(BrowserExercises::Refuse), None);
+        let checksum = format!("sum-{task_id}");
+        assert_eq!(
+            slide.editor_checksum(BrowserExercises::Allow),
+            Some(checksum.as_str())
+        );
+    }
+
+    /// A submission answers one task, so allowing browser exercises cannot make these answerable.
+    #[test]
+    fn a_slide_with_several_browser_tasks_stays_unsupported_when_browser_exercises_are_allowed() {
+        let slide = slide_with_tasks(vec![
+            tmc_task(Uuid::new_v4(), "browser"),
+            tmc_task(Uuid::new_v4(), "browser"),
+        ]);
+        assert_eq!(slide.unsupported, Some(MoocDownloadFailure::BrowserOnly));
+        assert_eq!(
+            slide.editor_download(BrowserExercises::Allow),
+            Err(MoocDownloadFailure::SeveralEditorTasks)
+        );
+        assert_eq!(slide.editor_task_id(BrowserExercises::Allow), None);
+
+        let slide = slide_with_tasks(vec![
+            tmc_task(Uuid::new_v4(), "editor"),
+            tmc_task(Uuid::new_v4(), "editor"),
+        ]);
+        assert_eq!(
+            slide.editor_download(BrowserExercises::Allow),
+            Err(MoocDownloadFailure::SeveralEditorTasks)
+        );
+    }
+
+    #[test]
+    fn a_mixed_slide_answers_its_editor_task_when_browser_exercises_are_allowed() {
+        let editor_task_id = Uuid::new_v4();
+        let slide = slide_with_tasks(vec![
+            tmc_task(Uuid::new_v4(), "browser"),
+            tmc_task(editor_task_id, "editor"),
+        ]);
+        assert_eq!(slide.unsupported, None);
+        assert_eq!(
+            slide.editor_task_id(BrowserExercises::Allow),
+            Some(editor_task_id)
         );
     }
 
@@ -672,7 +964,7 @@ mod test {
             &ExerciseType::Editor
         );
         assert_eq!(
-            slide.editor_stub_download_url(),
+            slide.editor_stub_download_url(BrowserExercises::Refuse),
             Some("http://example.com/e.tar.zst")
         );
         assert_eq!(slide.unsupported, None);
