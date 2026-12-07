@@ -1136,6 +1136,10 @@ fn exercise_carries_its_page_and_chapter() {
                 chapter.locking_status,
                 Some(tmc_langs::mooc::ChapterLockingStatus::NotUnlockedYet)
             );
+            assert_eq!(
+                chapter.lock,
+                Some(tmc_langs::mooc::ChapterLock::ClosedByTeacher)
+            );
         }
         other => panic!("expected MoocExerciseSlide, got {other:?}"),
     }
@@ -2165,6 +2169,7 @@ fn mock_exercise_for_submit(server: &mut mockito::Server) -> mockito::Mock {
                     "name": "Getting started",
                     "chapter_number": 1,
                     "locking_status": "not_unlocked_yet",
+                    "lock": { "reason": "closed_by_teacher" },
                 },
             })
             .to_string(),
@@ -2721,6 +2726,206 @@ fn submit_dont_block_returns_both_submission_ids_without_polling() {
         }
         other => panic!("expected MoocSubmissionFinished, got {other:?}"),
     }
+}
+
+const BROWSER_EXERCISE_ID: &str = "55555555-5555-4555-8555-555555555555";
+const BROWSER_TASK_ID: &str = "66666666-6666-4666-8666-666666666666";
+
+/// Mounts `GET exercises/{id}` for a slide whose only task is a browser task.
+fn mock_browser_only_exercise(server: &mut mockito::Server) -> mockito::Mock {
+    let stub_url = format!("{}/files/browser.tar.zst", server.url());
+    server
+        .mock(
+            "GET",
+            format!("/api/v0/exercise-services/client/exercises/{BROWSER_EXERCISE_ID}").as_str(),
+        )
+        .with_body(
+            serde_json::json!({
+                "slide_id": SUBMIT_SLIDE_ID,
+                "exercise_id": BROWSER_EXERCISE_ID,
+                "course_id": Uuid::new_v4(),
+                "exercise_name": "Browser",
+                "exercise_order_number": 0,
+                "tasks": [{
+                    "task_id": BROWSER_TASK_ID,
+                    "order_number": 0,
+                    "assignment": [],
+                    "public_spec": {
+                        "type": "browser",
+                        "archive_name": "browser.tar.zst",
+                        "stub_download_url": stub_url,
+                        "student_file_paths": ["src/main.py"],
+                        "checksum": "browser checksum",
+                        "browser_test": { "runtime": "python", "script": "" }
+                    },
+                    "model_solution_spec": null,
+                    "exercise_service_slug": "tmc"
+                }],
+            })
+            .to_string(),
+        )
+        .create()
+}
+
+#[test]
+fn submit_refuses_a_browser_only_exercise_without_allow_browser_exercises() {
+    let mut server = mockito::Server::new();
+    let _exercise = mock_browser_only_exercise(&mut server);
+    let project = submittable_project();
+    let config_dir = tempfile::tempdir().unwrap();
+    let projects_dir = tempfile::tempdir().unwrap();
+    let error = run_mooc_in_expect_error(
+        &server,
+        &[
+            "submit",
+            "--exercise-id",
+            BROWSER_EXERCISE_ID,
+            "--submission-path",
+            project.path().to_str().unwrap(),
+            "--dont-block",
+        ],
+        config_dir.path(),
+        projects_dir.path(),
+    );
+    assert_error_kind(error, "unsupported-exercise");
+}
+
+#[test]
+fn submit_answers_the_browser_task_with_allow_browser_exercises() {
+    let mut server = mockito::Server::new();
+    let _exercise = mock_browser_only_exercise(&mut server);
+    let task_submission_id = "77777777-7777-4777-8777-777777777777";
+    let _upload = mock_upload_for(&mut server, BROWSER_EXERCISE_ID);
+    let submit = server
+        .mock(
+            "POST",
+            format!("/api/v0/exercise-services/client/exercises/{BROWSER_EXERCISE_ID}/submit")
+                .as_str(),
+        )
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "exercise_slide_id": SUBMIT_SLIDE_ID,
+            "exercise_task_id": BROWSER_TASK_ID,
+            "answer_kind": "file",
+            "data_files": [SUBMIT_FILE_UPLOAD_ID],
+        })))
+        .with_body(
+            serde_json::json!({
+                "task_submission_id": task_submission_id,
+                "slide_submission_id": Uuid::new_v4(),
+            })
+            .to_string(),
+        )
+        .create();
+
+    let project = submittable_project();
+    let output = run_mooc(
+        &server,
+        &[
+            "submit",
+            "--exercise-id",
+            BROWSER_EXERCISE_ID,
+            "--submission-path",
+            project.path().to_str().unwrap(),
+            "--dont-block",
+            "--allow-browser-exercises",
+        ],
+    )
+    .unwrap();
+
+    submit.assert();
+    match data_of(output) {
+        DataKind::MoocSubmissionFinished(result) => {
+            assert_eq!(result.task_submission_id.to_string(), task_submission_id);
+        }
+        other => panic!("expected MoocSubmissionFinished, got {other:?}"),
+    }
+}
+
+#[test]
+fn download_or_update_downloads_a_browser_only_exercise_with_allow_browser_exercises() {
+    let mut server = mockito::Server::new();
+    let course_id = Uuid::new_v4();
+    let stub_url = format!("{}/files/browser.tar.zst", server.url());
+    server
+        .mock(
+            "GET",
+            format!("/api/v0/exercise-services/client/courses/{course_id}").as_str(),
+        )
+        .with_body(
+            serde_json::json!({
+                "id": course_id, "slug": "course", "name": "Course",
+                "description": null, "organization_name": "org",
+            })
+            .to_string(),
+        )
+        .create();
+    server
+        .mock(
+            "GET",
+            format!("/api/v0/exercise-services/client/courses/{course_id}/exercises").as_str(),
+        )
+        .with_body(
+            serde_json::json!([{
+                "slide_id": SUBMIT_SLIDE_ID, "exercise_id": BROWSER_EXERCISE_ID,
+                "course_id": course_id,
+                "exercise_name": "Browser", "exercise_order_number": 0,
+                "tasks": [{
+                    "task_id": BROWSER_TASK_ID, "order_number": 0, "assignment": [],
+                    "public_spec": {
+                        "type": "browser", "archive_name": "browser.tar.zst",
+                        "stub_download_url": stub_url,
+                        "student_file_paths": ["src/main.py"], "checksum": "browser checksum",
+                        "browser_test": { "runtime": "python", "script": "" }
+                    },
+                    "model_solution_spec": null, "exercise_service_slug": "tmc"
+                }],
+            }])
+            .to_string(),
+        )
+        .create();
+    server
+        .mock("GET", "/files/browser.tar.zst")
+        .with_body(make_tar_zst(&[("src/main.py", b"print('browser')")]))
+        .create();
+    let download = |extra: &[&str]| {
+        let config_dir = tempfile::tempdir().unwrap();
+        let projects_root = tempfile::tempdir().unwrap();
+        let course_id = course_id.to_string();
+        let mut args = vec![
+            "download-or-update-course-exercises",
+            "--course-id",
+            &course_id,
+            "--exercise-id",
+            BROWSER_EXERCISE_ID,
+        ];
+        args.extend_from_slice(extra);
+        let output = run_mooc_in(&server, &args, config_dir.path(), projects_root.path());
+        match data_of(output.unwrap()) {
+            DataKind::MoocExerciseDownload(result) => (result, projects_root),
+            other => panic!("expected MoocExerciseDownload, got {other:?}"),
+        }
+    };
+
+    let (refused, _projects_root) = download(&[]);
+    assert!(refused.downloaded.is_empty());
+    let failed = refused.failed.expect("the browser exercise fails");
+    assert_eq!(failed[0].2, tmc_langs::MoocDownloadFailure::BrowserOnly);
+
+    let (allowed, projects_root) = download(&["--allow-browser-exercises"]);
+    assert!(allowed.failed.is_none(), "{:?}", allowed.failed);
+    assert_eq!(allowed.downloaded.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(allowed.downloaded[0].path.join("src/main.py")).unwrap(),
+        "print('browser')"
+    );
+    let config = std::fs::read_to_string(
+        projects_root
+            .path()
+            .join("test/mooc/course/course_config.toml"),
+    )
+    .unwrap();
+    assert!(config.contains(BROWSER_TASK_ID), "{config}");
+    assert!(config.contains("browser checksum"), "{config}");
 }
 
 #[test]

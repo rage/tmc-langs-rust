@@ -552,6 +552,11 @@ pub struct Mooc {
     /// The frontend's own version, sent to courses.mooc.fi with `client_name`.
     #[clap(long, short = 'v')]
     pub client_version: Option<String>,
+    /// Treat exercises answered in the course material's browser editor (`unsupported:
+    /// browser-only`) like editor exercises: check, download, update, reset, submit and paste
+    /// them. Accepted before or after the subcommand.
+    #[clap(long, global = true)]
+    pub allow_browser_exercises: bool,
     #[clap(subcommand)]
     pub command: MoocCommand,
 }
@@ -1412,6 +1417,31 @@ mod mooc_test {
     }
 
     #[test]
+    fn allow_browser_exercises_goes_before_or_after_the_subcommand() {
+        let allows = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["tmc-langs-cli", "mooc", "--client-name", "client"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap();
+            match cli.command {
+                Command::Mooc(mooc) => mooc.allow_browser_exercises,
+                _ => unreachable!(),
+            }
+        };
+        assert!(allows(&[
+            "--allow-browser-exercises",
+            "check-exercise-updates"
+        ]));
+        assert!(allows(&[
+            "check-exercise-updates",
+            "--allow-browser-exercises"
+        ]));
+        assert!(!allows(&["check-exercise-updates"]));
+    }
+
+    #[test]
     fn reset_exercise() {
         get_matches_mooc(&[
             "reset-exercise",
@@ -1679,6 +1709,8 @@ mod test {
             tmc_langs::mooc::TmcExerciseSlide,
             tmc_langs::mooc::ExerciseChapter,
             tmc_langs::mooc::ChapterLockingStatus,
+            tmc_langs::mooc::ChapterLock,
+            tmc_langs::mooc::PrecedingChapter,
             tmc_langs::mooc::TmcExerciseTask,
             tmc_langs::mooc::PublicSpec,
             tmc_langs::mooc::ExerciseType,

@@ -66,7 +66,7 @@ use tmc_langs_plugins::{
 use tmc_langs_plugins::{AntPlugin, MavenPlugin};
 pub use tmc_langs_util::{FileError, file_util, notification_reporter, progress_reporter};
 use tmc_mooc_client::MoocClient;
-pub use tmc_mooc_client::{self as mooc, MoocDownloadFailure};
+pub use tmc_mooc_client::{self as mooc, BrowserExercises, MoocDownloadFailure};
 pub use tmc_testmycode_client as tmc;
 use toml::Value as TomlValue;
 use url::Url;
@@ -226,7 +226,8 @@ pub fn check_tmc_exercise_updates(
     Ok(updates)
 }
 
-/// Checks the server for updates to the mooc exercises in the given projects directory.
+/// Checks the server for updates to the mooc exercises in the given projects directory. A
+/// browser-only exercise is checked only when `browser_exercises` allows it.
 ///
 /// A course courses.mooc.fi refuses lands in `unchecked_courses` and the others are still
 /// checked; any other failure fails the whole check.
@@ -234,6 +235,7 @@ pub fn check_mooc_exercise_updates(
     client: &mooc::MoocClient,
     auth: &MoocAuth,
     projects_dir: &Path,
+    browser_exercises: BrowserExercises,
 ) -> Result<MoocExerciseUpdates, LangsError> {
     log::debug!("checking exercise updates in {}", projects_dir.display());
 
@@ -245,7 +247,7 @@ pub fn check_mooc_exercise_updates(
         if course_config.exercises.is_empty() {
             continue;
         }
-        match check_mooc_course_updates(client, auth, course_config) {
+        match check_mooc_course_updates(client, auth, course_config, browser_exercises) {
             Ok(course_updates) => {
                 updates.updated.extend(course_updates.updated);
                 updates.removed.extend(course_updates.removed);
@@ -273,6 +275,7 @@ fn check_mooc_course_updates(
     client: &mooc::MoocClient,
     auth: &MoocAuth,
     course_config: &MoocCourseConfig,
+    browser_exercises: BrowserExercises,
 ) -> Result<MoocExerciseUpdates, MoocAuthFailure> {
     let mut updates = MoocExerciseUpdates::default();
     // Keyed by exercise id: the stored `task_id` is the editor task's id, not an exercise key.
@@ -287,11 +290,11 @@ fn check_mooc_course_updates(
             missing.push(*exercise_id);
             continue;
         };
-        if server_exercise
-            .editor_checksum()
-            .map(|cs| cs != local_exercise.checksum)
-            .unwrap_or_default()
-        {
+        let Some(checksum) = server_exercise.editor_checksum(browser_exercises) else {
+            log::debug!("Not checking exercise {exercise_id} for updates: no task to work on");
+            continue;
+        };
+        if checksum != local_exercise.checksum {
             updates.updated.push(*exercise_id);
         }
     }
@@ -1108,11 +1111,13 @@ impl StoredCourse {
 
 /// Updates the mooc exercises in the local projects directory. The exercises of a course
 /// courses.mooc.fi refuses, and those whose archive fails to download or extract, land in
-/// `failed` and the rest are still updated.
+/// `failed` and the rest are still updated. A browser-only exercise is updated only when
+/// `browser_exercises` allows it.
 pub fn update_mooc_exercises(
     client: &MoocClient,
     auth: &MoocAuth,
     projects_dir: &Path,
+    browser_exercises: BrowserExercises,
 ) -> Result<DownloadOrUpdateMoocCourseExercisesResult, LangsError> {
     let mut config_update_lock = ProjectsConfig::lock_course_config_updates(projects_dir)?;
     let _config_update_guard = config_update_lock.lock()?;
@@ -1194,8 +1199,11 @@ pub fn update_mooc_exercises(
                 // Not tracked locally (e.g. deleted).
                 continue;
             };
-            // Browser exercises have no editor checksum; skip them.
-            let Some(new_checksum) = slide.editor_checksum() else {
+            let Some(new_checksum) = slide.editor_checksum(browser_exercises) else {
+                log::debug!(
+                    "Not updating exercise {}: no task to work on",
+                    slide.exercise_id
+                );
                 continue;
             };
             if new_checksum == local.checksum {
@@ -1207,7 +1215,7 @@ pub fn update_mooc_exercises(
                 &local.exercise_directory,
             );
             // The slide already carries the stub URL; no extra fetch.
-            let Some(download_url) = slide.editor_stub_download_url() else {
+            let Some(download_url) = slide.editor_stub_download_url(browser_exercises) else {
                 log::warn!(
                     "Skipping exercise {}: no downloadable editor task in public spec",
                     slide.exercise_id
@@ -1237,7 +1245,7 @@ pub fn update_mooc_exercises(
             // Persist the new checksum, or every later check re-reports the update.
             // Prefer the editor task id (the checksum's owner) over the stored one.
             let task_id = slide
-                .editor_task_id()
+                .editor_task_id(browser_exercises)
                 .or_else(|| {
                     projects_config
                         .mooc_courses
@@ -1391,6 +1399,7 @@ pub fn download_mooc_old_submission(
     output_path: &Path,
     submission_id: Uuid,
     save_old_state: bool,
+    browser_exercises: BrowserExercises,
 ) -> Result<MoocOldSubmissionRestore, LangsError> {
     log::debug!(
         "downloading old mooc submission {submission_id} for exercise {exercise_id} to {}",
@@ -1418,14 +1427,21 @@ pub fn download_mooc_old_submission(
         let temp = file_util::named_temp_file()?;
         compress_project_to(output_path, temp.path(), Compression::TarZstd, false, false)?;
         auth.call(client, |c| {
-            c.store_snapshot(exercise_id, temp.path(), mooc::api::SnapshotPurpose::Backup)
+            c.store_snapshot(
+                exercise_id,
+                temp.path(),
+                mooc::api::SnapshotPurpose::Backup,
+                browser_exercises,
+            )
         })?;
         log::debug!("backed up current state before downloading old submission");
     }
 
     let staging = staging_dir_beside(output_path)?;
     let base = staging.path();
-    let stub = auth.call(client, |c| c.download_exercise(exercise_id))?;
+    let stub = auth.call(client, |c| {
+        c.download_exercise(exercise_id, browser_exercises)
+    })?;
     extract_project(Cursor::new(stub), base, Compression::TarZstd, false, false)?;
     log::debug!("extracted fresh stub to temp base");
 
@@ -1449,7 +1465,7 @@ pub fn download_mooc_old_submission(
 /// projects config instance key (the API does not expose course instance ids).
 ///
 /// Per exercise: not found, in a chapter that has not opened yet, or no editor task (e.g.
-/// browser-only) -> failed;
+/// browser-only, unless `browser_exercises` allows it) -> failed;
 /// stored checksum matches -> skipped; otherwise the stub archive is downloaded,
 /// extracted and the course config updated. Results are keyed by the requested
 /// `exercise_id`.
@@ -1459,6 +1475,7 @@ pub fn download_or_update_mooc_course_exercises(
     projects_dir: &Path,
     exercise_ids: &[Uuid],
     source: MoocExerciseSource,
+    browser_exercises: BrowserExercises,
 ) -> Result<DownloadOrUpdateMoocCourseExercisesResult, LangsError> {
     log::debug!(
         "downloading or updating {} mooc exercises in {}",
@@ -1590,7 +1607,7 @@ pub fn download_or_update_mooc_course_exercises(
             continue;
         };
 
-        let (task_id, download_url) = match slide.require_editor_download() {
+        let (task_id, download_url) = match slide.require_editor_download(browser_exercises) {
             Ok(editor_download) => editor_download,
             Err(err) => {
                 let err = LangsError::from(err);
@@ -1603,7 +1620,10 @@ pub fn download_or_update_mooc_course_exercises(
             }
         };
         let download_url = download_url.to_string();
-        let checksum = slide.editor_checksum().unwrap_or_default().to_string();
+        let checksum = slide
+            .editor_checksum(browser_exercises)
+            .unwrap_or_default()
+            .to_string();
         let exercise_name = slide.exercise_name.clone();
 
         let course_config = projects_config.get_or_init_mooc_course_config(
@@ -2101,6 +2121,7 @@ pub fn reset_mooc_exercise(
     exercise_id: Uuid,
     exercise_path: &Path,
     save_old_state: bool,
+    browser_exercises: BrowserExercises,
 ) -> Result<(), LangsError> {
     log::debug!(
         "resetting mooc exercise {exercise_id} at {}",
@@ -2117,14 +2138,21 @@ pub fn reset_mooc_exercise(
             false,
         )?;
         auth.call(client, |c| {
-            c.store_snapshot(exercise_id, temp.path(), mooc::api::SnapshotPurpose::Backup)
+            c.store_snapshot(
+                exercise_id,
+                temp.path(),
+                mooc::api::SnapshotPurpose::Backup,
+                browser_exercises,
+            )
         })?;
         log::debug!("backed up current state before resetting exercise");
     }
 
     // Fetch before touching the directory: a download failure must not wipe
     // existing work.
-    let stub = auth.call(client, |c| c.download_exercise(exercise_id))?;
+    let stub = auth.call(client, |c| {
+        c.download_exercise(exercise_id, browser_exercises)
+    })?;
     let staging = staging_dir_beside(exercise_path)?;
     extract_project(
         Cursor::new(stub),
@@ -3524,10 +3552,52 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
         // the update list is keyed by EXERCISE id, the identity the extension addresses
         assert_eq!(updates.updated, vec![exercise_id]);
         assert!(updates.removed.is_empty());
+    }
+
+    #[test]
+    fn checks_a_browser_only_exercise_for_updates_only_when_browser_exercises_are_allowed() {
+        init();
+        let mut server = Server::new();
+        let projects_dir = tempfile::tempdir().unwrap();
+        let (_course_id, exercise_id, task_id) =
+            write_mooc_course_config(projects_dir.path(), "old checksum");
+        let browser_slide = editor_slide_json(
+            exercise_id,
+            task_id,
+            "new checksum",
+            "http://example.com/stub.tar.zst",
+        )
+        .replace(r#""type":"editor""#, r#""type":"browser""#);
+        assert!(browser_slide.contains(r#""type":"browser""#));
+        let _m = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"/api/v0/exercise-services/client/courses/[^/]+/exercises".to_string(),
+                ),
+            )
+            .with_body(format!("[{browser_slide}]"))
+            .create();
+
+        let client = mock_mooc_client(&server);
+        let auth = mock_mooc_auth(&server);
+        let check = |browser_exercises| {
+            check_mooc_exercise_updates(&client, &auth, projects_dir.path(), browser_exercises)
+                .unwrap()
+                .updated
+        };
+        assert!(check(BrowserExercises::Refuse).is_empty());
+        assert_eq!(check(BrowserExercises::Allow), vec![exercise_id]);
     }
 
     fn mooc_http_error(status: u16, obsolete_client: bool) -> Box<mooc::MoocClientError> {
@@ -3628,7 +3698,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(
             updates,
@@ -3682,7 +3758,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(
             updates,
@@ -3733,7 +3815,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(updates, MoocExerciseUpdates::default());
         assert!(
@@ -3774,7 +3862,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert!(result.downloaded.is_empty());
         let contents = file_util::read_file_to_string(
@@ -3807,7 +3901,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert!(result.downloaded.is_empty());
         let failed = result
@@ -3846,7 +3946,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
         assert_eq!(updates, MoocExerciseUpdates::default());
     }
 
@@ -3883,7 +3989,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(result.downloaded.len(), 1);
         // results are keyed by the exercise id, not the editor task id
@@ -3937,7 +4049,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(result.downloaded.len(), 1);
         assert_eq!(result.downloaded[0].exercise_id, exercise_id);
@@ -3995,7 +4113,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(result.downloaded.len(), 1);
         assert!(exercise_dir.join("R/main.R").is_file());
@@ -4052,7 +4176,13 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         assert_eq!(result.downloaded.len(), 1);
         assert_eq!(
@@ -4100,10 +4230,22 @@ checksum = 'new checksum'
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
 
-        let result = update_mooc_exercises(&client, &auth, projects_dir.path()).unwrap();
+        let result = update_mooc_exercises(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
         assert_eq!(result.downloaded.len(), 1);
 
-        let updates = check_mooc_exercise_updates(&client, &auth, projects_dir.path()).unwrap();
+        let updates = check_mooc_exercise_updates(
+            &client,
+            &auth,
+            projects_dir.path(),
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
         assert!(
             updates.updated.is_empty(),
             "update re-reported after the refreshed checksum should have been persisted: {updates:?}"
@@ -4150,7 +4292,15 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        reset_mooc_exercise(&client, &auth, exercise_id, &exercise_dir, false).unwrap();
+        reset_mooc_exercise(
+            &client,
+            &auth,
+            exercise_id,
+            &exercise_dir,
+            false,
+            BrowserExercises::Refuse,
+        )
+        .unwrap();
 
         let main = file_util::read_file_to_string(exercise_dir.join("src/main.py")).unwrap();
         assert_eq!(main, "print('fresh stub')");
@@ -4514,7 +4664,14 @@ checksum = 'new checksum'
 
         let client = mock_mooc_client(&server);
         let auth = mock_mooc_auth(&server);
-        let result = reset_mooc_exercise(&client, &auth, exercise_id, &exercise_path, false);
+        let result = reset_mooc_exercise(
+            &client,
+            &auth,
+            exercise_id,
+            &exercise_path,
+            false,
+            BrowserExercises::Refuse,
+        );
         assert!(
             result.is_err(),
             "a corrupt stub archive must make the reset fail"
@@ -4683,6 +4840,7 @@ directory = "skip-me"
             projects_dir.path(),
             &[ex_skip, ex_new, ex_browser, ex_missing],
             MoocExerciseSource::EnrolledCourses,
+            BrowserExercises::Refuse,
         )
         .unwrap();
 
@@ -4778,6 +4936,7 @@ directory = "skip-me"
             projects_dir.path(),
             &[ex_new],
             MoocExerciseSource::Course(course_id),
+            BrowserExercises::Refuse,
         )
         .unwrap();
 
@@ -4832,6 +4991,7 @@ directory = "skip-me"
             projects_dir.path(),
             &[closed_id],
             MoocExerciseSource::Course(course_id),
+            BrowserExercises::Refuse,
         )
         .unwrap();
 
@@ -4919,6 +5079,7 @@ directory = "skip-me"
             projects_dir.path(),
             &exercise_ids,
             MoocExerciseSource::Course(course_id),
+            BrowserExercises::Refuse,
         )
         .unwrap();
 

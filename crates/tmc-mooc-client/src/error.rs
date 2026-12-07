@@ -186,18 +186,12 @@ pub enum MoocClientError {
     },
     #[error(transparent)]
     JsonError(#[from] tmc_langs_util::JsonError),
-    #[error(
-        "Exercise {exercise_id} has no downloadable editor task; browser exercises \
-         have no project archive to download"
-    )]
+    #[error("Exercise {exercise_id} has no downloadable task; answer it in the course material")]
     NoDownloadableExerciseTask { exercise_id: Uuid },
-    #[error(
-        "Exercise {exercise_id} has no submittable editor task; browser exercises \
-         are solved in-browser and cannot be submitted from a native client"
-    )]
+    #[error("Exercise {exercise_id} has no submittable task; answer it in the course material")]
     NoSubmittableExerciseTask { exercise_id: Uuid },
     #[error(
-        "Exercise {exercise_id} has more than one editor task; answer it in the course material"
+        "Exercise {exercise_id} has more than one task to answer; answer it in the course material"
     )]
     SeveralEditorTasks { exercise_id: Uuid },
 }
