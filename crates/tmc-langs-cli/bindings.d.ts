@@ -545,10 +545,8 @@ chapter_number: number,
  */
 locking_status: ChapterLockingStatus | null,
 /**
- * Why the chapter's exercises take no submissions from the user, for telling them what opens
- * it. Absent when the chapter takes submissions, when the course does not lock chapters, from
- * a host that does not report it, and from CLIs older than this field. Exercises of a locked
- * chapter can still be downloaded.
+ * Why the chapter's exercises take no submissions from the user; they can still be downloaded.
+ * Absent when they do, from a host that does not report it, and from CLIs older than this field.
  */
 lock?: ChapterLock, }
 
