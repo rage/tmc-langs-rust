@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ZipError"],"fn":["compress_student_files","unzip"]};
+window.SIDEBAR_ITEMS = {"enum":["ZipError"],"fn":["compress_student_files","student_file_entries","unzip"],"struct":["StudentEntry"]};
