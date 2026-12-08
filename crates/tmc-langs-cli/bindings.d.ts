@@ -184,7 +184,7 @@ minimum_python_version?: PythonVer,
  */
 sandbox_image?: string,
 /**
- * Overrides the default archive size limit (500 Mb).
+ * Overrides the default submission size limit (1 MB, counted on raw student-file bytes).
  */
 submission_size_limit_mb?: number, }
 

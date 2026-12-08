@@ -65,7 +65,7 @@ pub struct TmcProjectYml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_image: Option<String>,
 
-    /// Overrides the default archive size limit (500 Mb).
+    /// Overrides the default submission size limit (1 MB, counted on raw student-file bytes).
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission_size_limit_mb: Option<u32>,
