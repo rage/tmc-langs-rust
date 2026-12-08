@@ -8,6 +8,7 @@ mod data;
 mod error;
 mod submission_packaging;
 mod submission_processing;
+mod submission_size;
 #[cfg(test)]
 mod test_util;
 
@@ -36,6 +37,10 @@ pub use crate::{
     error::{LangsError, ParamError},
     submission_packaging::{PrepareSubmission, prepare_submission},
     submission_processing::prepare_solution,
+    submission_size::{
+        SubmissionSize, SubmissionSizeLimitSource, SubmissionSizeNode, SubmissionSizeNodeKind,
+        submission_size,
+    },
 };
 use jwt_simple::prelude::*;
 // use heim::disk;
