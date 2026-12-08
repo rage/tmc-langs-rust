@@ -40,8 +40,15 @@ pub enum TmcError {
     ZstdRead(#[source] std::io::Error),
     #[error("Failed to write zstd archive")]
     ZstdWrite(#[source] std::io::Error),
-    #[error("Archive size limit exceeded when compressing project (limit: {limit} MB)")]
-    ArchiveSizeLimitExceeded { limit: u32 },
+    #[error(
+        "Archive size limit exceeded when compressing project (limit: {limit} MB, actual: {actual_bytes} bytes)"
+    )]
+    ArchiveSizeLimitExceeded {
+        /// In decimal megabytes.
+        limit: u32,
+        /// Raw bytes of the files being packed; a lower bound when packing stopped at the limit.
+        actual_bytes: u64,
+    },
 
     #[error("Failed to read line")]
     ReadLine(#[source] std::io::Error),

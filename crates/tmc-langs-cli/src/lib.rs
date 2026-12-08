@@ -63,6 +63,8 @@ pub fn map_parsing_result(result: Result<Cli, clap::Error>) -> ParsingResult {
                     http_status: None,
                     request_id: None,
                     retry_after_secs: None,
+                    limit_bytes: None,
+                    actual_bytes: None,
                     path: None,
                 }),
             }));
@@ -90,6 +92,7 @@ pub fn run(cli: Cli) -> Result<CliOutput, CliError> {
             let request_id = mooc_error.and_then(|err| err.request_id().map(str::to_string));
             let retry_after_secs = mooc_error.and_then(MoocClientError::retry_after_secs);
             let path = find_file_error_path(&e);
+            let (limit_bytes, actual_bytes) = find_submission_size_limit(&e).unzip();
             let sandbox_path = check_sandbox_err(&e);
             let output = CliOutput::OutputData(Box::new(OutputData {
                 status: Status::Finished,
@@ -102,6 +105,8 @@ pub fn run(cli: Cli) -> Result<CliOutput, CliError> {
                     request_id,
                     retry_after_secs,
                     path,
+                    limit_bytes,
+                    actual_bytes,
                 }),
             }));
             Err(CliError {
@@ -124,6 +129,27 @@ fn downcast_through_box<'a, E: std::error::Error + 'static>(
     cause
         .downcast_ref::<E>()
         .or_else(|| cause.downcast_ref::<Box<E>>().map(Box::as_ref))
+}
+
+fn tmc_error_in<'a>(
+    cause: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a tmc_langs::TmcError> {
+    cause.downcast_ref::<tmc_langs::TmcError>().or_else(|| {
+        cause
+            .downcast_ref::<LangsError>()
+            .and_then(LangsError::tmc_error)
+    })
+}
+
+/// The limit and the size of a submission rejected for being too large, in bytes.
+fn find_submission_size_limit(e: &anyhow::Error) -> Option<(u64, u64)> {
+    e.chain().find_map(|cause| match tmc_error_in(cause) {
+        Some(tmc_langs::TmcError::ArchiveSizeLimitExceeded {
+            limit,
+            actual_bytes,
+        }) => Some((u64::from(*limit) * 1000 * 1000, *actual_bytes)),
+        _ => None,
+    })
 }
 
 /// Goes through the error chain and checks for special error types that should be indicated by the Kind.
@@ -208,10 +234,12 @@ fn local_error_kind(cause: &(dyn std::error::Error + 'static)) -> Option<Kind> {
     {
         return Some(kind);
     }
-    if let Some(err) = cause.downcast_ref::<tmc_langs::TmcError>() {
+    if let Some(err) = tmc_error_in(cause) {
         match err {
-            tmc_langs::TmcError::ArchiveSizeLimitExceeded { .. }
-            | tmc_langs::TmcError::ArchiveExtractionLimitExceeded { .. } => {
+            tmc_langs::TmcError::ArchiveSizeLimitExceeded { .. } => {
+                return Some(Kind::SubmissionTooLarge);
+            }
+            tmc_langs::TmcError::ArchiveExtractionLimitExceeded { .. } => {
                 return Some(Kind::ArchiveTooLarge);
             }
             tmc_langs::TmcError::Command(err) => {
@@ -487,6 +515,17 @@ fn run_app(cli: Cli) -> Result<CliOutput> {
                     output_path.display()
                 ),
                 DataKind::CompressedProjectHash(hash),
+            )
+        }
+
+        Command::SubmissionSize { exercise_path } => {
+            let mut lock = Lock::dir(&exercise_path, LockOptions::Read)?;
+            let _guard = lock.lock()?;
+
+            let size = tmc_langs::submission_size(&exercise_path)?;
+            CliOutput::finished_with_data(
+                format!("measured submission at {}", exercise_path.display()),
+                DataKind::SubmissionSize(size),
             )
         }
 

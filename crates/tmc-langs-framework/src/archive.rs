@@ -546,6 +546,7 @@ impl<W: Write + Seek> ArchiveBuilder<W> {
             if self.size_total_b > size_limit_b {
                 return Err(TmcError::ArchiveSizeLimitExceeded {
                     limit: size_limit_mb,
+                    actual_bytes: self.size_total_b as u64,
                 });
             }
         }

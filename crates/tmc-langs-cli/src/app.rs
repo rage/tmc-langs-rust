@@ -81,6 +81,15 @@ pub enum Command {
         naive: bool,
     },
 
+    /// Reports the size of the files that submitting the exercise would send, as a tree, with the
+    /// submission size limit. Only reads file metadata. Does not fail when over the limit.
+    #[clap(long_about = SCHEMA_NULL)]
+    SubmissionSize {
+        /// Path to the directory where the exercise resides.
+        #[clap(long)]
+        exercise_path: PathBuf,
+    },
+
     /// Commands that communicate with the TMC server.
     Tmc(TestMyCode),
 
@@ -896,6 +905,11 @@ mod base_test {
             "--output-path",
             "path",
         ]);
+    }
+
+    #[test]
+    fn submission_size() {
+        get_matches(&["submission-size", "--exercise-path", "path"]);
     }
 
     /*
@@ -1738,6 +1752,11 @@ mod test {
             tmc_langs::mooc::Exam,
             tmc_langs::mooc::MoocClientUpdateData,
             tmc_langs::MoocOldSubmissionRestore,
+            // submissionSize
+            tmc_langs::SubmissionSize,
+            tmc_langs::SubmissionSizeLimitSource,
+            tmc_langs::SubmissionSizeNode,
+            tmc_langs::SubmissionSizeNodeKind,
             tmc_langs::MoocDownloadFailure,
             tmc_langs::TmcDownloadFailure,
             tmc_langs::CombinedMoocCourseData,

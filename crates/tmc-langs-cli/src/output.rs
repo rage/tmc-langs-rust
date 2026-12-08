@@ -95,6 +95,12 @@ pub enum DataKind {
         /// The file or folder a file-system error concerns.
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
+        /// The limit a `submission-too-large` error broke, in bytes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit_bytes: Option<u64>,
+        /// The raw size of the files a `submission-too-large` error rejected, in bytes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actual_bytes: Option<u64>,
     },
     Validation(Option<StyleValidationResult>),
     /// megabytes
@@ -129,6 +135,7 @@ pub enum DataKind {
     SubmissionFinished(SubmissionFinished),
     ConfigValue(ConfigValue),
     CompressedProjectHash(String),
+    SubmissionSize(tmc_langs::SubmissionSize),
     SubmissionSandbox(String),
     LocalExercises(Vec<LocalExercise>),
 
@@ -296,6 +303,9 @@ pub enum Kind {
     LocalConfigCorrupt,
     /// An archive is over a size or entry limit.
     ArchiveTooLarge,
+    /// The files to submit are over the exercise's submission size limit; the error carries
+    /// `limit_bytes` and `actual_bytes`.
+    SubmissionTooLarge,
     /// The exercise cannot be worked on in the editor: it has no editor task, several, or one of
     /// another exercise service.
     UnsupportedExercise,
@@ -392,6 +402,8 @@ mod test {
                 http_status: None,
                 request_id: None,
                 retry_after_secs: None,
+                limit_bytes: None,
+                actual_bytes: None,
                 path: None,
             }),
         }));

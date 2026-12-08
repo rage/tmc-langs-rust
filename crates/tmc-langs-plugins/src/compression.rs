@@ -14,7 +14,79 @@ use walkdir::{DirEntry, WalkDir};
 use zip::ZipArchive;
 pub use zip::result::ZipError;
 
+/// A file or directory that would be included in a submission archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudentEntry {
+    pub absolute_path: PathBuf,
+    /// Relative to the exercise root; empty for the root itself.
+    pub relative_path: PathBuf,
+    pub is_dir: bool,
+    /// Always 0 for directories.
+    pub size_bytes: u64,
+}
+
+/// Lists, in path order, what [`compress_student_files`] packs from `root`. Reads metadata only,
+/// never file contents.
+///
+/// Both packing and size reporting go through this, so they cannot disagree on the selection.
+pub fn student_file_entries<'a>(
+    policy: &'a dyn StudentFilePolicy,
+    root: &'a Path,
+) -> impl Iterator<Item = StudentEntry> + 'a {
+    WalkDir::new(root)
+        .sort_by(|a, b| a.path().cmp(b.path()))
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && contains_tmcnosubmit(e)))
+        .filter_map(|e| {
+            e.inspect_err(|e| log::warn!("leaving unreadable entry out of the archive: {e}"))
+                .ok()
+        })
+        .filter_map(move |entry| {
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .expect("all entries are inside root");
+            log::trace!(
+                "processing {} ({})",
+                entry.path().display(),
+                relative.display()
+            );
+            if entry.file_type().is_symlink() {
+                log::warn!("not packing symbolic link {}", entry.path().display());
+                return None;
+            }
+            if !policy.is_student_file(relative) {
+                return None;
+            }
+            let is_dir = entry.file_type().is_dir();
+            if !is_dir && is_sync_conflict_copy(entry.path()) {
+                log::warn!("not packing sync conflict copy {}", entry.path().display());
+                return None;
+            }
+            let size_bytes = if is_dir {
+                0
+            } else {
+                entry.metadata().map_or_else(
+                    |e| {
+                        log::warn!("could not read the size of {}: {e}", entry.path().display());
+                        0
+                    },
+                    |m| m.len(),
+                )
+            };
+            Some(StudentEntry {
+                absolute_path: entry.path().to_path_buf(),
+                relative_path: relative.to_path_buf(),
+                is_dir,
+                size_bytes,
+            })
+        })
+}
+
 /// Compresses the given directory, only including student files according to the given policy.
+///
+/// Fails with [`TmcError::ArchiveSizeLimitExceeded`], carrying the full raw size, when the
+/// student files add up to more than `size_limit_mb` decimal megabytes.
 pub fn compress_student_files(
     policy: &dyn StudentFilePolicy,
     root_directory: &Path,
@@ -23,6 +95,16 @@ pub fn compress_student_files(
     hash: bool,
     size_limit_mb: u32,
 ) -> Result<(Vec<u8>, Option<Hash>), TmcError> {
+    let entries: Vec<StudentEntry> = student_file_entries(policy, root_directory).collect();
+    let size_limit_b = u64::from(size_limit_mb) * 1000 * 1000;
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    if total_bytes > size_limit_b {
+        return Err(TmcError::ArchiveSizeLimitExceeded {
+            limit: size_limit_mb,
+            actual_bytes: total_bytes,
+        });
+    }
+
     let mut writer = ArchiveBuilder::new(
         Cursor::new(vec![]),
         compression,
@@ -30,59 +112,23 @@ pub fn compress_student_files(
         deterministic,
         hash,
     );
-    for entry in WalkDir::new(root_directory)
-        .sort_by(|a, b| a.path().cmp(b.path()))
-        .into_iter()
-        .filter_entry(|e| !contains_tmcnosubmit(e))
-        .filter_map(|e| {
-            e.inspect_err(|e| log::warn!("leaving unreadable entry out of the archive: {e}"))
-                .ok()
-        })
-    {
-        let relative = entry
-            .path()
-            .strip_prefix(root_directory)
-            .expect("all entries are inside root");
-        log::trace!(
-            "processing {} ({})",
-            entry.path().display(),
-            relative.display()
-        );
-        if entry.file_type().is_symlink() {
-            log::warn!("not packing symbolic link {}", entry.path().display());
-            continue;
-        }
-        if !policy.is_student_file(relative) {
-            continue;
-        }
-        if entry.file_type().is_file() && is_sync_conflict_copy(entry.path()) {
-            log::warn!("not packing sync conflict copy {}", entry.path().display());
-            continue;
-        }
+    for entry in &entries {
         let path = root_directory
             .parent()
             .map(|p| {
                 entry
-                    .path()
+                    .absolute_path
                     .strip_prefix(p)
                     .expect("entries are inside root_directory")
             })
-            .unwrap_or_else(|| entry.path());
-        if entry.file_type().is_dir() {
-            writer.add_directory(entry.path(), path)?;
+            .unwrap_or(&entry.absolute_path);
+        if entry.is_dir {
+            writer.add_directory(&entry.absolute_path, path)?;
         } else {
-            writer.add_file(entry.path(), path)?;
+            writer.add_file(&entry.absolute_path, path)?;
         }
     }
     let (cursor, hash) = writer.finish()?;
-    let size_limit_b = usize::try_from(size_limit_mb)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(1000 * 1000);
-    if cursor.get_ref().len() > size_limit_b {
-        return Err(TmcError::ArchiveSizeLimitExceeded {
-            limit: size_limit_mb,
-        });
-    }
     let data = cursor.into_inner();
     Ok((data, hash))
 }
