@@ -47,3 +47,14 @@ pub enum TestMyCodeClientError {
     #[error(transparent)]
     Plugin(#[from] tmc_langs_plugins::PluginError),
 }
+
+impl TestMyCodeClientError {
+    /// The [`TmcError`] this wraps, directly or through a plugin error. Needed because the
+    /// transparent wrappers hide it from the `source` chain.
+    pub fn tmc_error(&self) -> Option<&tmc_langs_framework::TmcError> {
+        match self {
+            Self::Plugin(tmc_langs_plugins::PluginError::Tmc(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
