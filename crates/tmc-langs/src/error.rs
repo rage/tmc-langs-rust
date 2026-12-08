@@ -171,6 +171,7 @@ impl LangsError {
     pub fn tmc_error(&self) -> Option<&tmc_langs_framework::TmcError> {
         match self {
             Self::Tmc(e) | Self::Plugin(tmc_langs_plugins::PluginError::Tmc(e)) => Some(e),
+            Self::TestMyCodeClient(e) => e.tmc_error(),
             _ => None,
         }
     }

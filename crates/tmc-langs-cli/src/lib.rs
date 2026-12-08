@@ -134,11 +134,17 @@ fn downcast_through_box<'a, E: std::error::Error + 'static>(
 fn tmc_error_in<'a>(
     cause: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a tmc_langs::TmcError> {
-    cause.downcast_ref::<tmc_langs::TmcError>().or_else(|| {
-        cause
-            .downcast_ref::<LangsError>()
-            .and_then(LangsError::tmc_error)
-    })
+    cause
+        .downcast_ref::<tmc_langs::TmcError>()
+        .or_else(|| {
+            cause
+                .downcast_ref::<LangsError>()
+                .and_then(LangsError::tmc_error)
+        })
+        .or_else(|| {
+            downcast_through_box::<TestMyCodeClientError>(cause)
+                .and_then(TestMyCodeClientError::tmc_error)
+        })
 }
 
 /// The limit and the size of a submission rejected for being too large, in bytes.
@@ -2180,6 +2186,46 @@ mod test {
             let kind_of_error = solve_error_kind(&anyhow::Error::from(error));
             assert_eq!(serde_json::to_value(kind_of_error).unwrap(), kind);
         }
+    }
+
+    #[test]
+    fn tmc_client_errors_wrapping_a_tmc_error_keep_their_kind() {
+        use tmc_langs::TmcError;
+        let plugin_error = || {
+            TestMyCodeClientError::Plugin(tmc_langs_plugins::PluginError::Tmc(
+                TmcError::ArchiveSizeLimitExceeded {
+                    limit: 5,
+                    actual_bytes: 6_000_000,
+                },
+            ))
+        };
+        let boxed = anyhow::Error::from(Box::new(plugin_error()));
+        let unboxed = anyhow::Error::from(plugin_error());
+        let in_langs_error = anyhow::Error::from(LangsError::from(Box::new(plugin_error())));
+        let mooc_path = anyhow::Error::from(LangsError::from(TmcError::ArchiveSizeLimitExceeded {
+            limit: 5,
+            actual_bytes: 6_000_000,
+        }));
+        for error in [boxed, unboxed, in_langs_error, mooc_path] {
+            assert_eq!(
+                serde_json::to_value(solve_error_kind(&error)).unwrap(),
+                "submission-too-large"
+            );
+            assert_eq!(
+                find_submission_size_limit(&error),
+                Some((5_000_000, 6_000_000))
+            );
+        }
+    }
+
+    #[test]
+    fn tmc_client_errors_without_a_tmc_error_are_not_size_errors() {
+        let error = anyhow::Error::from(Box::new(TestMyCodeClientError::NotAuthenticated));
+        assert_ne!(
+            serde_json::to_value(solve_error_kind(&error)).unwrap(),
+            "submission-too-large"
+        );
+        assert_eq!(find_submission_size_limit(&error), None);
     }
 
     #[test]
