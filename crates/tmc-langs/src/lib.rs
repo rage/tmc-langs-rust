@@ -1432,12 +1432,7 @@ pub fn download_mooc_old_submission(
         let temp = file_util::named_temp_file()?;
         compress_project_to(output_path, temp.path(), Compression::TarZstd, false, false)?;
         auth.call(client, |c| {
-            c.store_snapshot(
-                exercise_id,
-                temp.path(),
-                mooc::api::SnapshotPurpose::Backup,
-                browser_exercises,
-            )
+            c.create_backup(exercise_id, temp.path(), browser_exercises)
         })?;
         log::debug!("backed up current state before downloading old submission");
     }
@@ -2143,12 +2138,7 @@ pub fn reset_mooc_exercise(
             false,
         )?;
         auth.call(client, |c| {
-            c.store_snapshot(
-                exercise_id,
-                temp.path(),
-                mooc::api::SnapshotPurpose::Backup,
-                browser_exercises,
-            )
+            c.create_backup(exercise_id, temp.path(), browser_exercises)
         })?;
         log::debug!("backed up current state before resetting exercise");
     }

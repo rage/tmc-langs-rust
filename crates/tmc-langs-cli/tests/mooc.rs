@@ -2291,26 +2291,27 @@ fn mock_snapshot_upload_for(server: &mut mockito::Server, exercise_id: &str) -> 
         .create()
 }
 
-/// Mounts the snapshot upload and the snapshot endpoint, the latter expecting exactly one call
-/// for `purpose` and returning `snapshot_id`, plus a submit endpoint expecting none: a snapshot
-/// must never be a graded submission. All three are returned to keep them mounted.
+/// Mounts the snapshot upload and the `route` endpoint (`pastes` or `backups`), the latter
+/// expecting exactly one call naming the uploaded file and returning `body`, plus a submit
+/// endpoint expecting none: a snapshot must never be a graded submission. All three are returned
+/// to keep them mounted.
 fn mock_snapshot_steps_for(
     server: &mut mockito::Server,
     exercise_id: &str,
-    purpose: &str,
-    snapshot_id: &str,
+    route: &str,
+    body: serde_json::Value,
 ) -> (mockito::Mock, mockito::Mock, mockito::Mock) {
     let upload = mock_snapshot_upload_for(server, exercise_id);
     let snapshot = server
         .mock(
             "POST",
-            format!("/api/v0/exercise-services/client/exercises/{exercise_id}/snapshots").as_str(),
+            format!("/api/v0/exercise-services/client/exercises/{exercise_id}/{route}").as_str(),
         )
         .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-            "purpose": purpose,
+            "answer_kind": "file",
             "data_files": [SUBMIT_FILE_UPLOAD_ID],
         })))
-        .with_body(serde_json::json!({ "snapshot_id": snapshot_id }).to_string())
+        .with_body(body.to_string())
         .expect(1)
         .create();
     let submit = server
@@ -3277,8 +3278,8 @@ fn download_old_submission_save_old_state_backs_up_first() {
     let (_upload, snapshot, submit) = mock_snapshot_steps_for(
         &mut server,
         exercise_id,
-        "backup",
-        &Uuid::new_v4().to_string(),
+        "backups",
+        serde_json::json!({ "backup_id": Uuid::new_v4() }),
     );
     server
         .mock("GET", "/files/stub.tar.zst")
@@ -3640,8 +3641,8 @@ fn reset_exercise_401_between_backup_and_download_does_not_back_up_twice() {
     let (_upload, snapshot, submit) = mock_snapshot_steps_for(
         &mut server,
         exercise_id,
-        "backup",
-        &Uuid::new_v4().to_string(),
+        "backups",
+        serde_json::json!({ "backup_id": Uuid::new_v4() }),
     );
     // The first download attempt (after the backup) is rejected...
     let _rejected = server
@@ -3706,34 +3707,21 @@ fn reset_exercise_401_between_backup_and_download_does_not_back_up_twice() {
 }
 
 #[test]
-fn paste_stores_a_paste_snapshot_and_shares_it() {
-    // `mooc paste` stores an ungraded paste snapshot, never a graded submission, then
-    // shares the snapshot id the store returned. The share endpoint is mounted only at
-    // that id, and the submissions list expects no call.
+fn paste_creates_a_paste_in_one_request() {
+    // `mooc paste` stores an ungraded paste and gets its link in one request: no graded
+    // submission, no separate share call, no submissions list.
     let mut server = mockito::Server::new();
-    let snapshot_id = "bbbbbbbb-1111-1111-1111-111111111111";
 
     let _exercise = mock_exercise_for_submit(&mut server);
-    let (_upload, snapshot, submit) =
-        mock_snapshot_steps_for(&mut server, SUBMIT_EXERCISE_ID, "paste", snapshot_id);
-    let submissions = server
-        .mock(
-            "GET",
-            format!("/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/submissions")
-                .as_str(),
-        )
-        .expect(0)
-        .create();
+    let (_upload, paste, submit) = mock_snapshot_steps_for(
+        &mut server,
+        SUBMIT_EXERCISE_ID,
+        "pastes",
+        serde_json::json!({ "paste_url": "http://example.com/shared-submissions/tok123" }),
+    );
     let share = server
-        .mock(
-            "POST",
-            format!("/api/v0/exercise-services/client/submissions/{snapshot_id}/share").as_str(),
-        )
-        .with_body(
-            serde_json::json!({ "paste_url": "http://example.com/shared-submissions/tok123" })
-                .to_string(),
-        )
-        .expect(1)
+        .mock("POST", mockito::Matcher::Regex(r"/share$".to_string()))
+        .expect(0)
         .create();
 
     let project = submittable_project();
@@ -3749,10 +3737,9 @@ fn paste_stores_a_paste_snapshot_and_shares_it() {
     )
     .unwrap();
 
-    snapshot.assert();
+    paste.assert();
     submit.assert();
     share.assert();
-    submissions.assert();
     match data_of(output) {
         DataKind::MoocPaste(paste) => {
             assert_eq!(
@@ -3764,32 +3751,32 @@ fn paste_stores_a_paste_snapshot_and_shares_it() {
     }
 }
 
-#[test]
-fn paste_rate_limit_maps_to_rate_limited_kind() {
+/// Runs `mooc paste` against a `pastes` endpoint that answers 429 with `message_key`.
+fn paste_refused_with(message_key: &str, retry_after: Option<&str>) -> tmc_langs_cli::CliError {
     let mut server = mockito::Server::new();
     let _exercise = mock_exercise_for_submit(&mut server);
     let _upload = mock_snapshot_upload_for(&mut server, SUBMIT_EXERCISE_ID);
-    let _limited = server
+    let mut limited = server
         .mock(
             "POST",
-            format!("/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/snapshots")
+            format!("/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/pastes")
                 .as_str(),
         )
-        .with_status(429)
+        .with_status(429);
+    if let Some(retry_after) = retry_after {
+        limited = limited.with_header("retry-after", retry_after);
+    }
+    let _limited = limited
         .with_body(
             serde_json::json!({
                 "errors": [],
-                "message": "Too many pastes of this exercise; try again later.",
-                "message_key": "rate_limited",
+                "message": "Too many pastes of this exercise.",
+                "message_key": message_key,
                 "metadata": null,
                 "type": "rate_limit",
             })
             .to_string(),
         )
-        .create();
-    let share = server
-        .mock("POST", mockito::Matcher::Regex(r"/share$".to_string()))
-        .expect(0)
         .create();
 
     let config_dir = tempfile::tempdir().unwrap();
@@ -3797,7 +3784,7 @@ fn paste_rate_limit_maps_to_rate_limited_kind() {
     write_test_credentials(config_dir.path());
     let project = submittable_project();
 
-    let error = run_mooc_in_expect_error(
+    run_mooc_in_expect_error(
         &server,
         &[
             "paste",
@@ -3808,10 +3795,27 @@ fn paste_rate_limit_maps_to_rate_limited_kind() {
         ],
         config_dir.path(),
         projects_dir.path(),
-    );
+    )
+}
 
-    share.assert();
-    assert_error_kind(error, "rate-limited");
+#[test]
+fn paste_rate_limit_maps_to_paste_rate_limited_kind() {
+    let error = paste_refused_with("paste_rate_limited", Some("30"));
+    assert_eq!(error_data(&error)["retry_after_secs"], 30);
+    assert_error_kind(error, "paste-rate-limited");
+}
+
+#[test]
+fn paste_limit_maps_to_paste_limit_reached_kind() {
+    let error = paste_refused_with("paste_limit_reached", None);
+    assert!(error_data(&error)["retry_after_secs"].is_null());
+    assert_error_kind(error, "paste-limit-reached");
+}
+
+#[test]
+fn share_rate_limit_maps_to_share_rate_limited_kind() {
+    let error = paste_refused_with("share_rate_limited", Some("60"));
+    assert_error_kind(error, "share-rate-limited");
 }
 
 /// Runs a `mooc login`-family command in-process, returning the raw result so

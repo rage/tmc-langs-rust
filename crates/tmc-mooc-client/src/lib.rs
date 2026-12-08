@@ -106,8 +106,14 @@ pub const UPLOAD_EXPIRED_MESSAGE_KEY: &str = "upload_expired";
 /// this exercise by this user. Never a race, so it is never retried.
 pub const UNKNOWN_UPLOAD_MESSAGE_KEY: &str = "unknown_upload";
 
-/// Backend `message_key` of a 429: the user stored too many pastes of the exercise recently.
+/// Backend `message_key` of a 429 from the host-wide request limiter.
 pub const RATE_LIMITED_MESSAGE_KEY: &str = "rate_limited";
+/// 429: the user holds the maximum number of pastes of the exercise. No `Retry-After`.
+pub const PASTE_LIMIT_REACHED_MESSAGE_KEY: &str = "paste_limit_reached";
+/// 429: the user pasted the exercise too often recently.
+pub const PASTE_RATE_LIMITED_MESSAGE_KEY: &str = "paste_rate_limited";
+/// 429: the user created too many share links recently.
+pub const SHARE_RATE_LIMITED_MESSAGE_KEY: &str = "share_rate_limited";
 
 /// Backend `message_key`s of a refused submission (422 except where noted).
 pub const DEADLINE_PASSED_MESSAGE_KEY: &str = "deadline_passed";
@@ -468,26 +474,55 @@ impl MoocClient {
         }
     }
 
-    /// Stores an ungraded snapshot of an archive as the answer to an exercise's editor task and
-    /// returns its id, which [`Self::download_submission_files`] and [`Self::share_submission`]
-    /// take.
+    /// Stores an ungraded copy of an archive as the answer to an exercise's editor task and
+    /// returns the paste link, creating the paste and its share link in one request.
     ///
     /// Unlike a submit, it uses no try and is accepted after the deadline and when out of tries.
-    /// A [`api::SnapshotPurpose::Paste`] is rate limited ([`RATE_LIMITED_MESSAGE_KEY`]). Returns
-    /// [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise unless
+    /// Refused with 429 `paste_limit_reached`, `paste_rate_limited` or `share_rate_limited`.
+    /// Returns [`MoocClientError::NoSubmittableExerciseTask`] for a browser-only exercise unless
     /// `browser_exercises` allows it.
-    pub fn store_snapshot(
+    pub fn create_paste(
         &self,
         exercise_id: Uuid,
         archive: &Path,
-        purpose: api::SnapshotPurpose,
+        browser_exercises: BrowserExercises,
+    ) -> MoocClientResult<PasteResult> {
+        self.store_snapshot::<api::PasteResult>(exercise_id, archive, browser_exercises, "pastes")
+            .map(Into::into)
+    }
+
+    /// Stores an ungraded backup of an archive before local changes are discarded and returns
+    /// its id, which [`Self::download_submission_files`] takes. Like [`Self::create_paste`], it
+    /// uses no try.
+    pub fn create_backup(
+        &self,
+        exercise_id: Uuid,
+        archive: &Path,
         browser_exercises: BrowserExercises,
     ) -> MoocClientResult<Uuid> {
+        self.store_snapshot::<api::AnswerBackupResult>(
+            exercise_id,
+            archive,
+            browser_exercises,
+            "backups",
+        )
+        .map(|backup| backup.backup_id)
+    }
+
+    /// Uploads `archive` for a snapshot and posts it to `exercises/{id}/{route}`, uploading again
+    /// once if the host reaped the upload first.
+    fn store_snapshot<T: serde::de::DeserializeOwned>(
+        &self,
+        exercise_id: Uuid,
+        archive: &Path,
+        browser_exercises: BrowserExercises,
+        route: &str,
+    ) -> MoocClientResult<T> {
         let slide = self.exercise(exercise_id)?;
         let task_id = submittable_task_id(&slide, browser_exercises)?;
         let files = [(SUBMISSION_ARCHIVE_FILE_NAME, archive)];
         let store = |uploaded: &[api::AnswerFile]| {
-            self.store_uploaded_snapshot(exercise_id, slide.slide_id, task_id, uploaded, purpose)
+            self.post_file_answer(exercise_id, slide.slide_id, task_id, uploaded, route)
         };
         let uploaded = self.upload_files_for(exercise_id, &files, UploadFor::Snapshot)?;
         match store(&uploaded) {
@@ -503,31 +538,23 @@ impl MoocClient {
         }
     }
 
-    fn store_uploaded_snapshot(
+    /// Posts a file answer naming already-stored files to `exercises/{id}/{route}`.
+    fn post_file_answer<T: serde::de::DeserializeOwned>(
         &self,
         exercise_id: Uuid,
         slide_id: Uuid,
         task_id: Uuid,
         uploaded: &[api::AnswerFile],
-        purpose: api::SnapshotPurpose,
-    ) -> MoocClientResult<Uuid> {
-        let snapshot = api::NewAnswerSnapshot {
-            purpose,
-            exercise_slide_id: slide_id,
-            exercise_task_id: task_id,
-            data_json: None,
-            data_files: uploaded.iter().map(|file| file.id).collect(),
-        };
-        let snapshot = serialize::to_json_vec(&snapshot)
+        route: &str,
+    ) -> MoocClientResult<T> {
+        let answer = file_answer(slide_id, task_id, uploaded);
+        let answer = serialize::to_json_vec(&answer)
             .map_err(Into::into)
             .map_err(Box::new)?;
-
-        let url = make_client_api_url(self, format!("exercises/{exercise_id}/snapshots"))?;
-        let res = self
-            .request(Method::POST, url)
-            .json_body(snapshot)
-            .send_expect_json::<api::AnswerSnapshotResult>()?;
-        Ok(res.snapshot_id)
+        let url = make_client_api_url(self, format!("exercises/{exercise_id}/{route}"))?;
+        self.request(Method::POST, url)
+            .json_body(answer)
+            .send_expect_json::<T>()
     }
 
     /// Submits a body naming already-stored files. Split out of [`Self::submit`]
@@ -539,15 +566,7 @@ impl MoocClient {
         task_id: Uuid,
         uploaded: &[api::AnswerFile],
     ) -> MoocClientResult<ExerciseTaskSubmissionResult> {
-        let submission = api::ExerciseSlideSubmission {
-            exercise_slide_id: slide_id,
-            exercise_task_id: task_id,
-            // The host reads an absent `answer_kind` as `json`, then rejects a json answer
-            // that names files, so omitting it would 422 every submission.
-            answer_kind: Some(api::AnswerKind::File),
-            data_json: None,
-            data_files: Some(uploaded.iter().map(|file| file.id).collect()),
-        };
+        let submission = file_answer(slide_id, task_id, uploaded);
         let submission = serialize::to_json_vec(&submission)
             .map_err(Into::into)
             .map_err(Box::new)?;
@@ -571,9 +590,9 @@ impl MoocClient {
         Ok(res.into())
     }
 
-    /// Returns the current user's past submissions and snapshots of an exercise, newest first.
-    /// Each item's `id` is the value passed to [`MoocClient::download_submission_files`] and
-    /// [`MoocClient::share_submission`].
+    /// Returns the current user's past submissions, pastes and backups of an exercise, newest
+    /// first. Each item's `id` is the value passed to [`MoocClient::download_submission_files`];
+    /// only a graded submission's can go to [`MoocClient::share_submission`].
     pub fn get_exercise_submissions(
         &self,
         exercise_id: Uuid,
@@ -604,8 +623,9 @@ impl MoocClient {
         Ok(res.data_files)
     }
 
-    /// Mints a shareable link to an existing submission or snapshot of the current user and
-    /// returns the paste URL.
+    /// Mints a shareable link to a graded submission of the current user and returns the paste
+    /// URL. A paste or backup id, or another user's submission, is a 404; use
+    /// [`Self::create_paste`] to share an archive.
     pub fn share_submission(&self, submission_id: Uuid) -> MoocClientResult<PasteResult> {
         let url = make_client_api_url(self, format!("submissions/{submission_id}/share"))?;
         let res = self
@@ -626,7 +646,25 @@ fn may_carry_bearer(url: &Url) -> bool {
     }
 }
 
-/// Which request will name an upload; a snapshot's upload skips the deadline and try checks.
+/// The body of a submit, paste or backup whose answer is the given uploaded files.
+fn file_answer(
+    slide_id: Uuid,
+    task_id: Uuid,
+    uploaded: &[api::AnswerFile],
+) -> api::ExerciseSlideSubmission {
+    api::ExerciseSlideSubmission {
+        exercise_slide_id: slide_id,
+        exercise_task_id: task_id,
+        // The host reads an absent `answer_kind` as `json`, then rejects a json answer
+        // that names files, so omitting it would 422 every submission.
+        answer_kind: Some(api::AnswerKind::File),
+        data_json: None,
+        data_files: Some(uploaded.iter().map(|file| file.id).collect()),
+    }
+}
+
+/// Which request will name an upload; a paste's or backup's upload skips the deadline and try
+/// checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UploadFor {
     Submission,
@@ -1430,7 +1468,7 @@ impl From<api::GradingProgress> for GradingProgress {
 }
 
 /// A past submission or snapshot of the current user to an exercise. `id` is what
-/// [`MoocClient::download_submission_files`] and [`MoocClient::share_submission`] take.
+/// [`MoocClient::download_submission_files`] takes.
 #[derive(Debug, Serialize, JsonSchema)]
 #[cfg_attr(feature = "ts-rs", derive(TS))]
 pub struct ExerciseSlideSubmissionListItem {
@@ -2965,8 +3003,8 @@ mod test {
             .create()
     }
 
-    fn snapshots_path() -> String {
-        format!("/api/v0/exercise-services/client/exercises/{EXERCISE_ID}/snapshots")
+    fn snapshot_route_path(route: &str) -> String {
+        format!("/api/v0/exercise-services/client/exercises/{EXERCISE_ID}/{route}")
     }
 
     /// Mocks the `?for=snapshot` upload, returning one stored file with [`FILE_UPLOAD_ID`].
@@ -2992,63 +3030,98 @@ mod test {
     }
 
     #[test]
-    fn stores_a_snapshot_from_a_snapshot_upload() {
+    fn create_backup_posts_the_archive_as_a_file_answer() {
         init();
         let mut server = Server::new();
         let client = make_client(&server);
-        let snapshot_id = Uuid::new_v4();
+        let backup_id = Uuid::new_v4();
         mock_editor_exercise(&mut server);
         let upload = mock_snapshot_upload(&mut server);
-        let snapshot = server
-            .mock("POST", snapshots_path().as_str())
+        let backup = server
+            .mock("POST", snapshot_route_path("backups").as_str())
             .match_header("content-type", "application/json")
             .match_body(Matcher::Json(serde_json::json!({
-                "purpose": "backup",
                 "exercise_slide_id": SLIDE_ID,
                 "exercise_task_id": TASK_ID,
+                "answer_kind": "file",
                 "data_files": [FILE_UPLOAD_ID],
             })))
-            .with_body(serde_json::json!({ "snapshot_id": snapshot_id }).to_string())
+            .with_body(serde_json::json!({ "backup_id": backup_id }).to_string())
             .create();
 
         let stored = client
-            .store_snapshot(
+            .create_backup(
                 Uuid::parse_str(EXERCISE_ID).unwrap(),
                 Path::new("./tests/data/file"),
-                api::SnapshotPurpose::Backup,
                 BrowserExercises::Refuse,
             )
             .unwrap();
 
-        assert_eq!(stored, snapshot_id);
+        assert_eq!(stored, backup_id);
         upload.assert();
-        snapshot.assert();
+        backup.assert();
     }
 
     #[test]
-    fn store_snapshot_retries_the_upload_once_on_upload_expired() {
+    fn create_paste_posts_the_archive_and_returns_the_link() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        mock_editor_exercise(&mut server);
+        let upload = mock_snapshot_upload(&mut server);
+        let paste = server
+            .mock("POST", snapshot_route_path("pastes").as_str())
+            .match_body(Matcher::Json(serde_json::json!({
+                "exercise_slide_id": SLIDE_ID,
+                "exercise_task_id": TASK_ID,
+                "answer_kind": "file",
+                "data_files": [FILE_UPLOAD_ID],
+            })))
+            .with_body(
+                serde_json::json!({ "paste_url": "http://example.com/shared-submissions/abc" })
+                    .to_string(),
+            )
+            .create();
+
+        let result = client
+            .create_paste(
+                Uuid::parse_str(EXERCISE_ID).unwrap(),
+                Path::new("./tests/data/file"),
+                BrowserExercises::Refuse,
+            )
+            .unwrap();
+
+        assert_eq!(
+            result.paste_url,
+            "http://example.com/shared-submissions/abc"
+        );
+        upload.assert();
+        paste.assert();
+    }
+
+    #[test]
+    fn create_paste_retries_the_upload_once_on_upload_expired() {
         init();
         let mut server = Server::new();
         let client = make_client(&server);
         mock_editor_exercise(&mut server);
         let upload = mock_snapshot_upload(&mut server).expect(2);
         server
-            .mock("POST", snapshots_path().as_str())
+            .mock("POST", snapshot_route_path("pastes").as_str())
             .with_status(422)
             .with_body(upload_expired_body())
             .expect(1)
             .create();
         server
-            .mock("POST", snapshots_path().as_str())
-            .with_body(serde_json::json!({ "snapshot_id": Uuid::new_v4() }).to_string())
+            .mock("POST", snapshot_route_path("pastes").as_str())
+            .with_body(serde_json::json!({ "paste_url": "http://example.com/p" }).to_string())
             .expect(1)
             .create();
 
         client
-            .store_snapshot(
+            .create_paste(
                 Uuid::parse_str(EXERCISE_ID).unwrap(),
                 Path::new("./tests/data/file"),
-                api::SnapshotPurpose::Paste,
                 BrowserExercises::Refuse,
             )
             .unwrap();

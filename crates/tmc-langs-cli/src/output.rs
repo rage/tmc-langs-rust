@@ -258,8 +258,18 @@ pub enum Kind {
     /// exist, or not for this user.
     ExerciseNotFound,
     /// courses.mooc.fi answered 429 (backend `message_key: "rate_limited"`): the user made too
-    /// many pastes of the exercise recently and should try again later.
+    /// many requests recently and should try again later.
     RateLimited,
+    /// courses.mooc.fi answered 429 (backend `message_key: "paste_rate_limited"`): the user
+    /// pasted this exercise too often recently. Comes with `Retry-After`.
+    PasteRateLimited,
+    /// courses.mooc.fi answered 429 (backend `message_key: "paste_limit_reached"`): the user
+    /// already holds the maximum number of pastes of this exercise. Retrying does not help until one
+    /// is removed, so there is no `Retry-After`.
+    PasteLimitReached,
+    /// courses.mooc.fi answered 429 (backend `message_key: "share_rate_limited"`): the user made
+    /// too many share links recently. Comes with `Retry-After`.
+    ShareRateLimited,
     /// A submission came after the exercise's deadline (its own, else its chapter's)
     /// (backend `message_key: "deadline_passed"`, HTTP 422).
     DeadlinePassed,
