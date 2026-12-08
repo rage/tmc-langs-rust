@@ -411,6 +411,9 @@ fn mooc_error_kind(err: &MoocClientError) -> Option<Kind> {
                 Some(mooc::UPLOAD_EXPIRED_MESSAGE_KEY) => Some(Kind::UploadExpired),
                 Some(mooc::UNKNOWN_UPLOAD_MESSAGE_KEY) => Some(Kind::UnknownUpload),
                 Some(mooc::RATE_LIMITED_MESSAGE_KEY) => Some(Kind::RateLimited),
+                Some(mooc::PASTE_LIMIT_REACHED_MESSAGE_KEY) => Some(Kind::PasteLimitReached),
+                Some(mooc::PASTE_RATE_LIMITED_MESSAGE_KEY) => Some(Kind::PasteRateLimited),
+                Some(mooc::SHARE_RATE_LIMITED_MESSAGE_KEY) => Some(Kind::ShareRateLimited),
                 Some(mooc::INSUFFICIENT_SCOPE_MESSAGE_KEY) => Some(Kind::InsufficientScope),
                 Some(mooc::NO_ACCESS_MESSAGE_KEY) => Some(Kind::Forbidden),
                 // `duplicate_upload` is left unmapped: only a buggy client triggers it.
@@ -1733,17 +1736,9 @@ fn run_mooc_inner(
                 false,
             )?;
 
-            // Separate calls so that a 401 on the idempotent share never stores the
-            // snapshot twice.
-            let snapshot_id = auth.call(client, |c| {
-                c.store_snapshot(
-                    exercise_id,
-                    temp.path(),
-                    mooc::api::SnapshotPurpose::Paste,
-                    browser_exercises,
-                )
+            let paste = auth.call(client, |c| {
+                c.create_paste(exercise_id, temp.path(), browser_exercises)
             })?;
-            let paste = auth.call(client, |c| c.share_submission(snapshot_id))?;
             CliOutput::finished_with_data("pasted exercise", DataKind::MoocPaste(paste))
         }
         MoocCommand::GetExerciseSubmissions { exercise_id } => {

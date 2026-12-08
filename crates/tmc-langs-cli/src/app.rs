@@ -677,9 +677,9 @@ pub enum MoocCommand {
         #[clap(long)]
         submission_id: Uuid,
     },
-    /// Stores the exercise as an ungraded paste snapshot and shares it, returning a
-    /// public paste URL. Uses no try. Fails with the `rate-limited` error kind after
-    /// too many pastes of the exercise.
+    /// Stores the exercise as an ungraded paste and returns its public paste URL. Uses no try.
+    /// Fails with the `paste-rate-limited`, `paste-limit-reached` or `share-rate-limited`
+    /// error kind when a paste or share limit is hit.
     #[clap(long_about = schema_leaked::<mooc::PasteResult>())]
     Paste {
         #[clap(long)]
