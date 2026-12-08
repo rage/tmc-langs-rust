@@ -54,8 +54,6 @@ pub struct SubmissionSize {
     pub total_bytes: u64,
     pub file_count: u64,
     pub over_limit: bool,
-    /// Size of the compressed archive; not computed yet.
-    pub archive_bytes: Option<u64>,
     pub root: SubmissionSizeNode,
 }
 
@@ -95,7 +93,6 @@ pub fn submission_size(exercise_path: &Path) -> Result<SubmissionSize, LangsErro
         total_bytes: root.bytes,
         file_count: root.file_count,
         over_limit: root.bytes > limit_bytes,
-        archive_bytes: None,
         root,
     })
 }
@@ -180,7 +177,6 @@ mod test {
         write(&root, "skipme/.tmcnosubmit", 0);
         write(&root, "data/big.csv", 3000);
         write(&root, "data/small.csv", 10);
-        write(&root, ".tmcproject.yml", 0);
         file_util::write_to_file(tmc_project_yml.as_bytes(), root.join(".tmcproject.yml")).unwrap();
         (temp, root)
     }
@@ -203,7 +199,6 @@ mod test {
 
         assert_eq!(size.total_bytes, 10 + 100 + 50 + 3000 + 10);
         assert_eq!(size.file_count, 5);
-        assert_eq!(size.archive_bytes, None);
         assert_eq!(size.root.name, "ex");
         assert_eq!(size.root.path, "");
         assert_eq!(size.root.kind, SubmissionSizeNodeKind::Dir);

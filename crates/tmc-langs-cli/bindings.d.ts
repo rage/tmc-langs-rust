@@ -786,11 +786,7 @@ limit_bytes: number, limit_source: SubmissionSizeLimitSource,
 /**
  * Raw size of the submitted files, which is what the limit applies to.
  */
-total_bytes: number, file_count: number, over_limit: boolean,
-/**
- * Size of the compressed archive; not computed yet.
- */
-archive_bytes: number | null, root: SubmissionSizeNode, }
+total_bytes: number, file_count: number, over_limit: boolean, root: SubmissionSizeNode, }
 
 export type SubmissionSizeLimitSource = "default" | "tmcproject-yml";
 

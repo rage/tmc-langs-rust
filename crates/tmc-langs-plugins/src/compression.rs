@@ -129,13 +129,6 @@ pub fn compress_student_files(
         }
     }
     let (cursor, hash) = writer.finish()?;
-    let archive_bytes = cursor.get_ref().len() as u64;
-    if archive_bytes > size_limit_b {
-        return Err(TmcError::ArchiveSizeLimitExceeded {
-            limit: size_limit_mb,
-            actual_bytes: archive_bytes,
-        });
-    }
     let data = cursor.into_inner();
     Ok((data, hash))
 }

@@ -46,7 +46,6 @@ fn submission_size_outputs_a_tree() {
             "total_bytes": 310,
             "file_count": 2,
             "over_limit": false,
-            "archive_bytes": null,
             "root": {
                 "name": "ex",
                 "path": "",
