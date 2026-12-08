@@ -487,13 +487,8 @@ impl MoocClient {
         archive: &Path,
         browser_exercises: BrowserExercises,
     ) -> MoocClientResult<PasteResult> {
-        let res = self.store_snapshot::<api::PasteResult>(
-            exercise_id,
-            archive,
-            browser_exercises,
-            "pastes",
-        )?;
-        Ok(res.into())
+        self.store_snapshot::<api::PasteResult>(exercise_id, archive, browser_exercises, "pastes")
+            .map(Into::into)
     }
 
     /// Stores an ungraded backup of an archive before local changes are discarded and returns
@@ -505,13 +500,13 @@ impl MoocClient {
         archive: &Path,
         browser_exercises: BrowserExercises,
     ) -> MoocClientResult<Uuid> {
-        let res = self.store_snapshot::<api::AnswerBackupResult>(
+        self.store_snapshot::<api::AnswerBackupResult>(
             exercise_id,
             archive,
             browser_exercises,
             "backups",
-        )?;
-        Ok(res.backup_id)
+        )
+        .map(|backup| backup.backup_id)
     }
 
     /// Uploads `archive` for a snapshot and posts it to `exercises/{id}/{route}`, uploading again
