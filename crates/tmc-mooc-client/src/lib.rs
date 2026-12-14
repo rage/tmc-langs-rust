@@ -931,6 +931,9 @@ pub struct Course {
     /// Staff get exercises of unopened chapters and model solutions whatever their progress.
     #[serde(default)]
     pub is_staff: bool,
+    /// How the course numbers its exercises; `off` from a host that predates the field.
+    #[serde(default)]
+    pub exercise_numbering: ExerciseNumbering,
 }
 
 impl From<api::Course> for Course {
@@ -950,6 +953,46 @@ impl From<api::Course> for Course {
             successor_course_id: value.successor_course_id,
             is_enrolled: value.is_enrolled,
             is_staff: value.is_staff,
+            exercise_numbering: value.exercise_numbering.into(),
+        }
+    }
+}
+
+/// How a course numbers its exercises, which the course material shows too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[cfg_attr(feature = "ts-rs", derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ExerciseNumbering {
+    /// The chapter number, then the position in the chapter: `3.2`.
+    PerChapter,
+    /// The position among all the course's chaptered exercises: `17`.
+    CourseWide,
+    /// No numbers.
+    #[default]
+    Off,
+    /// A value newer than this client; read it as `off`.
+    Unrecognized,
+}
+
+// Hand-written rather than `#[serde(other)]`, which ts-rs cannot parse.
+impl<'de> Deserialize<'de> for ExerciseNumbering {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "per_chapter" => Self::PerChapter,
+            "course_wide" => Self::CourseWide,
+            "off" => Self::Off,
+            _ => Self::Unrecognized,
+        })
+    }
+}
+
+impl From<api::ExerciseNumbering> for ExerciseNumbering {
+    fn from(value: api::ExerciseNumbering) -> Self {
+        match value {
+            api::ExerciseNumbering::PerChapter => Self::PerChapter,
+            api::ExerciseNumbering::CourseWide => Self::CourseWide,
+            api::ExerciseNumbering::Off => Self::Off,
+            api::ExerciseNumbering::Unrecognized => Self::Unrecognized,
         }
     }
 }
@@ -1095,6 +1138,10 @@ pub struct ExerciseProgress {
     /// A teacher's grading that overrides the automatic score. `None` when there is none to show.
     #[serde(default)]
     pub teacher_review: Option<TeacherReview>,
+    /// The exercise's current number as `TmcExerciseSlide::exercise_number`, also for exercises of
+    /// chapters that are no longer open.
+    #[serde(default)]
+    pub exercise_number: Option<i32>,
 }
 
 /// Where an answer is in an exercise's review process. No stage takes new answers.
@@ -1313,6 +1360,7 @@ impl From<api::ExerciseProgress> for ExerciseProgress {
             exercise_locked: value.exercise_locked,
             reviewing_stage: value.reviewing_stage.map(Into::into),
             teacher_review: value.teacher_review.map(Into::into),
+            exercise_number: value.exercise_number,
         }
     }
 }
@@ -1600,6 +1648,7 @@ mod test {
                     exercise_locked: false,
                     reviewing_stage: Some(api::ReviewingStage::PeerReview),
                     teacher_review: None,
+                    exercise_number: Some(4),
                 })),
                 submission_page_url: Some("https://example.com/page#ex".to_string()),
             });
@@ -1615,6 +1664,10 @@ mod test {
             "Passed"
         );
         assert_eq!(grading["grading"]["exercise_progress"]["max_tries"], 3);
+        assert_eq!(
+            grading["grading"]["exercise_progress"]["exercise_number"],
+            4
+        );
         assert_eq!(grading["grading"]["exercise_progress"]["tries_left"], 2);
         assert_eq!(
             grading["grading"]["exercise_progress"]["pending_teacher_review"],
@@ -2157,6 +2210,50 @@ mod test {
     fn course_with_unknown_ai_policy_reads_as_unrecognized() {
         let course = course_with(serde_json::json!({ "ai_policy": "some_future_policy" }));
         assert_eq!(course.ai_policy, CourseAiPolicy::Unrecognized);
+    }
+
+    #[test]
+    fn course_exercise_numbering_is_passed_through() {
+        let course = course_with(serde_json::json!({ "exercise_numbering": "per_chapter" }));
+        assert_eq!(course.exercise_numbering, ExerciseNumbering::PerChapter);
+        let course = course_with(serde_json::json!({ "exercise_numbering": "course_wide" }));
+        assert_eq!(course.exercise_numbering, ExerciseNumbering::CourseWide);
+    }
+
+    #[test]
+    fn course_without_exercise_numbering_reads_as_off() {
+        let course = course_with(serde_json::json!({}));
+        assert_eq!(course.exercise_numbering, ExerciseNumbering::Off);
+    }
+
+    /// The host's own type cannot serialize a value newer than its crate; ours must.
+    #[test]
+    fn unknown_exercise_numbering_from_the_host_serializes_as_unrecognized() {
+        let course: api::Course = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(),
+            "slug": "s",
+            "name": "n",
+            "description": null,
+            "organization_name": "o",
+            "exercise_numbering": "by_page",
+        }))
+        .unwrap();
+        let course = serde_json::to_value(Course::from(course)).unwrap();
+        assert_eq!(course["exercise_numbering"], "unrecognized");
+    }
+
+    #[test]
+    fn exercise_progress_exercise_number_is_passed_through() {
+        let progress: api::ExerciseProgress = serde_json::from_value(serde_json::json!({
+            "exercise_id": Uuid::nil(),
+            "score_given": 0.0,
+            "score_maximum": 1,
+            "completed": false,
+            "attempted": false,
+            "exercise_number": 7,
+        }))
+        .unwrap();
+        assert_eq!(ExerciseProgress::from(progress).exercise_number, Some(7));
     }
 
     #[test]

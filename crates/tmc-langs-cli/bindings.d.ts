@@ -506,9 +506,15 @@ is_enrolled: boolean | null,
 /**
  * Staff get exercises of unopened chapters and model solutions whatever their progress.
  */
-is_staff: boolean, }
+is_staff: boolean,
+/**
+ * How the course numbers its exercises; `off` from a host that predates the field.
+ */
+exercise_numbering: ExerciseNumbering, }
 
 export type CourseAiPolicy = "not_set" | "no_ai" | "planning_only" | "limited" | "full_use" | "required" | "unrecognized";
+
+export type ExerciseNumbering = "per_chapter" | "course_wide" | "off" | "unrecognized";
 
 export type TmcExerciseSlide = { slide_id: string, exercise_id: string,
 /**
@@ -535,6 +541,17 @@ page_url: string | null,
  */
 chapter: ExerciseChapter | null,
 /**
+ * `true` when the user may see the exercise's model solution now. Course lists strip the
+ * solution itself; `exercise` serves it once this is `true`.
+ */
+model_solution_revealed: boolean,
+/**
+ * Formatted as the course's `exercise_numbering` says. Counts exercises this API does not
+ * serve, so it can have gaps. `None` when the course does not number exercises, and from a
+ * host that predates the field.
+ */
+exercise_number: number | null,
+/**
  * Why the exercise cannot be downloaded to work on in an editor: `browser-only` or
  * `several-editor-tasks`, the failure `download-or-update-course-exercises` would report.
  * `--allow-browser-exercises` lets a `browser-only` one be downloaded and submitted anyway.
@@ -556,7 +573,12 @@ locking_status: ChapterLockingStatus | null,
  * Why the chapter's exercises take no submissions from the user; they can still be downloaded.
  * Absent when they do, from a host that does not report it, and from CLIs older than this field.
  */
-lock?: ChapterLock, }
+lock?: ChapterLock,
+/**
+ * How many of the chapter's exercises on pages the user can see the course's exercise list
+ * leaves out because this client cannot answer them. Set by the course's exercise list only.
+ */
+unserved_exercise_count: number | null, }
 
 export type ChapterLockingStatus = "Unlocked" | "CompletedAndLocked" | "NotUnlockedYet";
 
@@ -751,7 +773,12 @@ reviewing_stage: ReviewingStage | null,
 /**
  * A teacher's grading that overrides the automatic score. `None` when there is none to show.
  */
-teacher_review: TeacherReview | null, }
+teacher_review: TeacherReview | null,
+/**
+ * The exercise's current number as `TmcExerciseSlide::exercise_number`, also for exercises of
+ * chapters that are no longer open.
+ */
+exercise_number: number | null, }
 
 export type ExerciseStanding = "NotAttempted" | "Attempted" | "Passed" | "OutOfTries" | "Unrecognized";
 

@@ -338,6 +338,7 @@ mod test {
                 "successor_course_id": null,
                 "is_enrolled": true,
                 "is_staff": false,
+                "exercise_numbering": "per_chapter",
             },
             "slides": [{
                 "slide_id": "0e1a9e5c-4c1b-4b8e-9c3a-1b0c6a2f5d01",
@@ -369,7 +370,10 @@ mod test {
                     "name": "Getting started",
                     "chapter_number": 1,
                     "locking_status": "Unlocked",
+                    "unserved_exercise_count": 2,
                 },
+                "model_solution_revealed": true,
+                "exercise_number": 3,
             }],
             "progress": {
                 "course_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
@@ -386,6 +390,7 @@ mod test {
                     "exercise_locked": true,
                     "reviewing_stage": "waiting_for_teacher",
                     "teacher_review": null,
+                    "exercise_number": 3,
                 }],
                 "closed_chapters": [{
                     "id": "0e1a9e5c-4c1b-4b8e-9c3a-1b0c6a2f5d05",
