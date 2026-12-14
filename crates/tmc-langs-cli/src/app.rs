@@ -1720,6 +1720,7 @@ mod test {
             tmc_langs::mooc::CurrentUser,
             tmc_langs::mooc::Course,
             tmc_langs::mooc::CourseAiPolicy,
+            tmc_langs::mooc::ExerciseNumbering,
             tmc_langs::mooc::TmcExerciseSlide,
             tmc_langs::mooc::ExerciseChapter,
             tmc_langs::mooc::ChapterLockingStatus,

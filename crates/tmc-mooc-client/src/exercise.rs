@@ -30,6 +30,15 @@ pub struct TmcExerciseSlide {
     pub page_url: Option<String>,
     /// `None` for an exercise outside any chapter, or from a host that does not report it.
     pub chapter: Option<ExerciseChapter>,
+    /// `true` when the user may see the exercise's model solution now. Course lists strip the
+    /// solution itself; `exercise` serves it once this is `true`.
+    #[serde(default)]
+    pub model_solution_revealed: bool,
+    /// Formatted as the course's `exercise_numbering` says. Counts exercises this API does not
+    /// serve, so it can have gaps. `None` when the course does not number exercises, and from a
+    /// host that predates the field.
+    #[serde(default)]
+    pub exercise_number: Option<i32>,
     /// Why the exercise cannot be downloaded to work on in an editor: `browser-only` or
     /// `several-editor-tasks`, the failure `download-or-update-course-exercises` would report.
     /// `--allow-browser-exercises` lets a `browser-only` one be downloaded and submitted anyway.
@@ -57,6 +66,10 @@ pub struct ExerciseChapter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub lock: Option<ChapterLock>,
+    /// How many of the chapter's exercises on pages the user can see the course's exercise list
+    /// leaves out because this client cannot answer them. Set by the course's exercise list only.
+    #[serde(default)]
+    pub unserved_exercise_count: Option<i32>,
 }
 
 impl From<api::ExerciseChapter> for ExerciseChapter {
@@ -69,6 +82,7 @@ impl From<api::ExerciseChapter> for ExerciseChapter {
                 .locking_status
                 .and_then(ChapterLockingStatus::from_api),
             lock: value.lock.map(Into::into),
+            unserved_exercise_count: value.unserved_exercise_count,
         }
     }
 }
@@ -289,6 +303,8 @@ impl TryFrom<api::ExerciseSlide> for TmcExerciseSlide {
                 .collect::<Result<_, _>>()?,
             page_url: value.page_url,
             chapter: value.chapter.map(Into::into),
+            model_solution_revealed: value.model_solution_revealed,
+            exercise_number: value.exercise_number,
             unsupported: None,
         };
         slide.unsupported = slide.editor_download(BrowserExercises::Refuse).err();
@@ -656,6 +672,32 @@ mod test {
         assert!(slide.tasks[0].model_solution_spec.is_none());
         assert_eq!(slide.editor_task_id(BrowserExercises::Allow), None);
         assert_eq!(slide.unsupported, Some(MoocDownloadFailure::BrowserOnly));
+    }
+
+    #[test]
+    fn numbering_and_model_solution_fields_are_passed_through() {
+        let slide: api::ExerciseSlide = serde_json::from_value(serde_json::json!({
+            "slide_id": Uuid::nil(),
+            "exercise_id": Uuid::nil(),
+            "course_id": Uuid::nil(),
+            "exercise_name": "n",
+            "exercise_order_number": 0,
+            "deadline": null,
+            "tasks": [],
+            "model_solution_revealed": true,
+            "exercise_number": 12,
+            "chapter": {
+                "id": Uuid::nil(),
+                "name": "c",
+                "chapter_number": 1,
+                "unserved_exercise_count": 3,
+            },
+        }))
+        .unwrap();
+        let slide: TmcExerciseSlide = slide.try_into().unwrap();
+        assert!(slide.model_solution_revealed);
+        assert_eq!(slide.exercise_number, Some(12));
+        assert_eq!(slide.chapter.unwrap().unserved_exercise_count, Some(3));
     }
 
     /// The chapter as the host sends it, read into the CLI's type.
