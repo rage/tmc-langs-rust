@@ -14,7 +14,7 @@ use tmc_langs::{
 };
 use tmc_langs_cli::{
     app::Cli,
-    output::{CliOutput, DataKind, OutputData, OutputResult},
+    output::{CliOutput, DataKind, OutputData, OutputResult, StatusUpdateData},
 };
 use uuid::Uuid;
 
@@ -815,6 +815,160 @@ fn mooc_422_upload_expired_surfaces_only_after_the_retry_fails() {
     upload.assert();
     submit.assert();
     assert_error_kind(error, "upload-expired");
+}
+
+/// Runs `mooc submit` of [`submittable_project`] expecting it to fail.
+fn submit_expect_error(server: &mockito::Server) -> tmc_langs_cli::CliError {
+    let config_dir = tempfile::tempdir().unwrap();
+    let projects_dir = tempfile::tempdir().unwrap();
+    write_test_credentials(config_dir.path());
+    let project = submittable_project();
+    run_mooc_in_expect_error(
+        server,
+        &[
+            "submit",
+            "--exercise-id",
+            SUBMIT_EXERCISE_ID,
+            "--submission-path",
+            project.path().to_str().unwrap(),
+        ],
+        config_dir.path(),
+        projects_dir.path(),
+    )
+}
+
+#[test]
+fn answer_proof_refusals_map_to_their_own_kinds() {
+    let cases = [
+        (409_u16, "answer_proof_stale", "answer-proof-stale"),
+        (422, "answer_proof_missing", "answer-proof-missing"),
+        (422, "answer_proof_invalid", "answer-proof-invalid"),
+        (
+            422,
+            "upload_awaits_answer_proof",
+            "upload-awaits-answer-proof",
+        ),
+    ];
+    for (status, message_key, kind) in cases {
+        let mut server = mockito::Server::new();
+        let _exercise = mock_exercise_for_submit(&mut server);
+        let _upload = mock_upload_for_submit(&mut server);
+        let _refused = server
+            .mock(
+                "POST",
+                format!("/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/submit")
+                    .as_str(),
+            )
+            .with_status(status.into())
+            .with_body(
+                serde_json::json!({
+                    "type": "validation_error",
+                    "message_key": message_key,
+                    "message": "refused",
+                })
+                .to_string(),
+            )
+            .expect_at_least(1)
+            .create();
+
+        let error = submit_expect_error(&server);
+
+        assert_http_status(&error, Some(status));
+        assert_error_kind(error, kind);
+    }
+}
+
+#[test]
+fn a_challenge_that_cannot_be_solved_in_time_maps_to_answer_proof_out_of_time() {
+    let mut server = mockito::Server::new();
+    let _exercise = mock_exercise_for_submit(&mut server);
+    let _expired = server
+        .mock(
+            "GET",
+            format!(
+                "/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/answer-challenge"
+            )
+            .as_str(),
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_body(
+            serde_json::json!({
+                "challenge": serde_json::from_str::<serde_json::Value>(ANSWER_CHALLENGE).unwrap(),
+                "expected_work": 2,
+                "expires_at": "2000-01-01T00:00:00Z",
+                "expires_in_seconds": 0,
+                "slowdown": "strong",
+                "reason": "user",
+            })
+            .to_string(),
+        )
+        .create();
+    let upload = server
+        .mock(
+            "POST",
+            format!("/api/v0/exercise-services/client/exercises/{SUBMIT_EXERCISE_ID}/files")
+                .as_str(),
+        )
+        .expect(0)
+        .create();
+
+    let error = submit_expect_error(&server);
+
+    upload.assert();
+    assert_error_kind(error, "answer-proof-out-of-time");
+}
+
+static ANSWER_PROOF_UPDATES: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+
+#[test]
+fn submit_reports_the_answer_proof_slowdown_as_a_status_update() {
+    let mut server = mockito::Server::new();
+    let _exercise = mock_exercise_for_submit(&mut server);
+    let (_upload, _submit) = mock_submit(&mut server, &Uuid::new_v4().to_string());
+    progress_reporter::subscribe::<tmc_langs::mooc::MoocClientUpdateData, _>(|update| {
+        let output = CliOutput::StatusUpdate(StatusUpdateData::MoocClientUpdateData(update));
+        ANSWER_PROOF_UPDATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(serde_json::to_value(output).unwrap());
+    });
+    let project = submittable_project();
+
+    run_mooc(
+        &server,
+        &[
+            "submit",
+            "--exercise-id",
+            SUBMIT_EXERCISE_ID,
+            "--submission-path",
+            project.path().to_str().unwrap(),
+            "--dont-block",
+        ],
+    )
+    .unwrap();
+
+    let updates = std::mem::take(
+        &mut *ANSWER_PROOF_UPDATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let started = updates
+        .iter()
+        .find(|update| update["finished"] == false)
+        .unwrap_or_else(|| panic!("no answer proof stage started: {updates:?}"));
+    assert_eq!(started["output-kind"], "status-update");
+    assert_eq!(started["update-data-kind"], "mooc-client-update-data");
+    let data = &started["data"];
+    assert_eq!(data["client-update-data-kind"], "answer-proof");
+    assert_eq!(data["exercise_id"], SUBMIT_EXERCISE_ID);
+    assert_eq!(data["slowdown"], "mild");
+    assert_eq!(data["reason"], serde_json::Value::Null);
+    assert_eq!(data["expected_work"], 2);
+    assert!(data["expected_seconds"].is_number());
+    assert!(
+        updates.iter().any(|update| update["finished"] == true),
+        "the stage must finish: {updates:?}"
+    );
 }
 
 #[test]
@@ -2183,9 +2337,37 @@ const SUBMIT_EXERCISE_PAGE_URL: &str = "http://example.com/org/uh-cs/courses/jav
 /// The host file id the mocked upload endpoint hands out.
 const SUBMIT_FILE_UPLOAD_ID: &str = "cccccccc-2222-2222-2222-222222222222";
 
-/// Mounts the upload endpoint a submit posts its archive to before naming it.
-/// Returned so the caller keeps it alive for the duration of the test.
+/// A cost-1 proof-of-work challenge, unsigned as the mock never verifies it, whose solution is
+/// counter 1.
+const ANSWER_CHALLENGE: &str = r#"{"parameters":{"algorithm":"PBKDF2/SHA-256","cost":1,"keyLength":32,"keyPrefix":"ab309a5352598796e78e48a7bddf567e","nonce":"000102030405060708090a0b0c0d0e0f","salt":"f0e0d0c0b0a090807060504030201000"},"signature":"00"}"#;
+
+/// Mounts the answer-challenge endpoint every upload and answer fetches a challenge from first.
+fn mock_answer_challenge(server: &mut mockito::Server, exercise_id: &str) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            format!("/api/v0/exercise-services/client/exercises/{exercise_id}/answer-challenge")
+                .as_str(),
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_body(
+            serde_json::json!({
+                "challenge": serde_json::from_str::<serde_json::Value>(ANSWER_CHALLENGE).unwrap(),
+                "expected_work": 2,
+                "expires_at": "2100-01-01T00:00:00Z",
+                "expires_in_seconds": 300,
+                "slowdown": "mild",
+                "reason": null,
+            })
+            .to_string(),
+        )
+        .create()
+}
+
+/// Mounts the upload endpoint a submit posts its archive to before naming it, and the challenge
+/// it is made under; returns the upload's mock.
 fn mock_upload_for(server: &mut mockito::Server, exercise_id: &str) -> mockito::Mock {
+    mock_answer_challenge(server, exercise_id);
     server
         .mock(
             "POST",
@@ -2265,8 +2447,10 @@ fn mock_submit(
     mock_submit_steps(server, task_submission_id, &Uuid::new_v4().to_string())
 }
 
-/// Mounts the `?for=snapshot` upload a snapshot posts its archive to before naming it.
+/// Mounts the `?for=snapshot` upload a snapshot posts its archive to before naming it, and the
+/// challenge it is made under.
 fn mock_snapshot_upload_for(server: &mut mockito::Server, exercise_id: &str) -> mockito::Mock {
+    mock_answer_challenge(server, exercise_id);
     server
         .mock(
             "POST",

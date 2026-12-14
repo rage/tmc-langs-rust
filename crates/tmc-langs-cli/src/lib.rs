@@ -416,6 +416,12 @@ fn mooc_error_kind(err: &MoocClientError) -> Option<Kind> {
                 Some(mooc::SHARE_RATE_LIMITED_MESSAGE_KEY) => Some(Kind::ShareRateLimited),
                 Some(mooc::INSUFFICIENT_SCOPE_MESSAGE_KEY) => Some(Kind::InsufficientScope),
                 Some(mooc::NO_ACCESS_MESSAGE_KEY) => Some(Kind::Forbidden),
+                Some(mooc::ANSWER_PROOF_STALE_MESSAGE_KEY) => Some(Kind::AnswerProofStale),
+                Some(mooc::ANSWER_PROOF_MISSING_MESSAGE_KEY) => Some(Kind::AnswerProofMissing),
+                Some(mooc::ANSWER_PROOF_INVALID_MESSAGE_KEY) => Some(Kind::AnswerProofInvalid),
+                Some(mooc::UPLOAD_AWAITS_ANSWER_PROOF_MESSAGE_KEY) => {
+                    Some(Kind::UploadAwaitsAnswerProof)
+                }
                 // `duplicate_upload` is left unmapped: only a buggy client triggers it.
                 _ => None,
             };
@@ -437,7 +443,9 @@ fn mooc_error_kind(err: &MoocClientError) -> Option<Kind> {
             }
         }
         MoocClientError::NotAuthenticated { .. } => Some(Kind::NotLoggedIn),
-        MoocClientError::DeserializingResponse { .. } => Some(Kind::UnexpectedResponse),
+        MoocClientError::DeserializingResponse { .. }
+        | MoocClientError::InvalidAnswerChallenge { .. } => Some(Kind::UnexpectedResponse),
+        MoocClientError::AnswerProofOutOfTime { .. } => Some(Kind::AnswerProofOutOfTime),
         MoocClientError::NoDownloadableExerciseTask { .. }
         | MoocClientError::NoSubmittableExerciseTask { .. }
         | MoocClientError::SeveralEditorTasks { .. } => Some(Kind::UnsupportedExercise),
@@ -1557,6 +1565,16 @@ fn mooc_logout(client_name: &str, root_url: &url::Url, client_id: &str) -> Resul
     Ok(CliOutput::logged_out())
 }
 
+/// Packs the exercise at `path` into a temporary archive to send to courses.mooc.fi. Holds the
+/// exercise's lock only while packing, as sending may solve a proof of work for minutes.
+fn compress_mooc_answer(path: &Path) -> Result<tempfile::NamedTempFile> {
+    let temp = file_util::named_temp_file()?;
+    let mut lock = Lock::dir(path, LockOptions::Read)?;
+    let _guard = lock.lock()?;
+    tmc_langs::compress_project_to(path, temp.path(), Compression::TarZstd, false, false)?;
+    Ok(temp)
+}
+
 fn run_mooc_inner(
     mooc: Mooc,
     client: &MoocClient,
@@ -1685,17 +1703,7 @@ fn run_mooc_inner(
             submission_path,
             dont_block,
         } => {
-            let mut lock = Lock::dir(&submission_path, LockOptions::Read)?;
-            let _guard = lock.lock()?;
-
-            let temp = file_util::named_temp_file()?;
-            tmc_langs::compress_project_to(
-                &submission_path,
-                temp.path(),
-                Compression::TarZstd,
-                false,
-                false,
-            )?;
+            let temp = compress_mooc_answer(&submission_path)?;
 
             let result = auth.call(client, |c| {
                 c.submit_exercise(exercise_id, temp.path(), browser_exercises)
@@ -1724,17 +1732,7 @@ fn run_mooc_inner(
             exercise_id,
             submission_path,
         } => {
-            let mut lock = Lock::dir(&submission_path, LockOptions::Read)?;
-            let _guard = lock.lock()?;
-
-            let temp = file_util::named_temp_file()?;
-            tmc_langs::compress_project_to(
-                &submission_path,
-                temp.path(),
-                Compression::TarZstd,
-                false,
-                false,
-            )?;
+            let temp = compress_mooc_answer(&submission_path)?;
 
             let paste = auth.call(client, |c| {
                 c.create_paste(exercise_id, temp.path(), browser_exercises)
