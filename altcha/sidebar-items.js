@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["create_challenge","parse_verification_data","sign_challenge","solve_challenge","verify_fields_hash","verify_server_signature","verify_solution"],"mod":["error","types"]};

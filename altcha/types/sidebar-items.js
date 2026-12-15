@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CounterMode","HmacAlgorithm"],"struct":["Challenge","ChallengeParameters","CreateChallengeOptions","Payload","ServerSignaturePayload","ServerSignatureVerificationData","Solution","SolveChallengeOptions","VerifyServerSignatureResult","VerifySolutionOptions","VerifySolutionResult"]};
