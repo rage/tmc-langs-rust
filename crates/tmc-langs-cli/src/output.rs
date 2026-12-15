@@ -288,6 +288,22 @@ pub enum Kind {
     /// The exercise takes no more submissions from the user, whatever its chapter's locking
     /// status says (backend `message_key: "exercise_locked"`, HTTP 403).
     ExerciseLocked,
+    /// Sending the answer takes more proof-of-work than this machine is expected to finish
+    /// before courses.mooc.fi's challenge expires. The work drops as the user sends fewer answers,
+    /// so waiting and trying again later helps.
+    AnswerProofOutOfTime,
+    /// The proof-of-work challenge went stale twice: sending answers got harder after each was
+    /// issued (backend `message_key: "answer_proof_stale"`, HTTP 409).
+    AnswerProofStale,
+    /// courses.mooc.fi got no proof of work with the answer
+    /// (backend `message_key: "answer_proof_missing"`, HTTP 422). A client bug.
+    AnswerProofMissing,
+    /// courses.mooc.fi rejected the answer's proof of work: wrong, expired, for another exercise
+    /// or user, or already used (backend `message_key: "answer_proof_invalid"`, HTTP 422).
+    AnswerProofInvalid,
+    /// The answer named an upload bound to another proof-of-work challenge that no answer has
+    /// used (backend `message_key: "upload_awaits_answer_proof"`, HTTP 422). A client bug.
+    UploadAwaitsAnswerProof,
     /// The server refused the request as invalid (a 4xx with no more specific kind); retrying
     /// the same request cannot help.
     InvalidRequest,

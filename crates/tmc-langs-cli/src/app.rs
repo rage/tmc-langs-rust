@@ -1752,6 +1752,8 @@ mod test {
             tmc_langs::mooc::TeacherDecision,
             tmc_langs::mooc::Exam,
             tmc_langs::mooc::MoocClientUpdateData,
+            tmc_langs::mooc::AnswerSlowdown,
+            tmc_langs::mooc::AnswerSlowdownReason,
             tmc_langs::MoocOldSubmissionRestore,
             // submissionSize
             tmc_langs::SubmissionSize,

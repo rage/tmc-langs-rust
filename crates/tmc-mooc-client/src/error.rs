@@ -194,6 +194,18 @@ pub enum MoocClientError {
         "Exercise {exercise_id} has more than one task to answer; answer it in the course material"
     )]
     SeveralEditorTasks { exercise_id: Uuid },
+    /// Sending the answer takes more work than this machine is expected to finish before the
+    /// challenge expires. The work decays as the user sends fewer answers, so waiting helps.
+    #[error(
+        "Preparing this answer could take up to {expected_secs} s, but its challenge expires in \
+         {available_secs} s; wait a while and try again"
+    )]
+    AnswerProofOutOfTime {
+        expected_secs: u64,
+        available_secs: u64,
+    },
+    #[error("courses.mooc.fi sent an answer challenge this client cannot solve: {error}")]
+    InvalidAnswerChallenge { error: String },
 }
 
 impl MoocClientError {

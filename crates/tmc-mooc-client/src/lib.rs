@@ -2,13 +2,15 @@
 
 //! Used to communicate with the Courses MOOC server. See the `MoocClient` struct for more details.
 
+mod answer_proof;
 mod auth;
 mod error;
 mod exercise;
 mod grading;
 
-use self::error::redact_query;
+use self::{answer_proof::AnswerProof, error::redact_query};
 pub use self::{
+    answer_proof::{AnswerSlowdown, AnswerSlowdownReason},
     auth::{
         AUTH_REQUEST_TIMEOUT, DEFAULT_CLIENT_ID, DEFAULT_POLL_INTERVAL_SECS, DEVICE_GRANT_TYPE,
         DEVICE_SCOPE, DeviceAuthorizationResponse, DeviceTokenPoll, device_authorization,
@@ -38,7 +40,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tmc_langs_util::{JsonError, serialize};
 #[cfg(feature = "ts-rs")]
@@ -129,6 +131,14 @@ pub const CHAPTER_NOT_UNLOCKED_YET_MESSAGE_KEY: &str = "chapter_not_unlocked_yet
 pub const CHAPTER_COMPLETED_AND_LOCKED_MESSAGE_KEY: &str = "chapter_completed_and_locked";
 /// 403 refusing a submit while `ExerciseProgress::exercise_locked` is set.
 pub const EXERCISE_LOCKED_MESSAGE_KEY: &str = "exercise_locked";
+/// 422s refusing an answer's or upload's proof of work.
+pub const ANSWER_PROOF_MISSING_MESSAGE_KEY: &str = "answer_proof_missing";
+pub const ANSWER_PROOF_INVALID_MESSAGE_KEY: &str = "answer_proof_invalid";
+/// 422: an answer names an upload made with another challenge that no answer has spent.
+pub const UPLOAD_AWAITS_ANSWER_PROOF_MESSAGE_KEY: &str = "upload_awaits_answer_proof";
+/// 409: the challenge was issued at a lower difficulty than the answer now takes. Answers retry
+/// once with a fresh challenge, so the CLI sees it only when that fails too.
+pub const ANSWER_PROOF_STALE_MESSAGE_KEY: &str = "answer_proof_stale";
 
 /// File name sent for the submitted project archive. The host stores it as the
 /// upload's `name`; nothing depends on the extension.
@@ -393,8 +403,29 @@ impl MoocClient {
         Ok(result)
     }
 
-    /// Stores files for an exercise, returning the host's record of each in the
-    /// order they were sent.
+    /// Fetches and solves a challenge for the user's next answer of `kind` to the exercise. See
+    /// [`answer_proof::solve`] for the status update and the refusal it may end in.
+    fn answer_proof(
+        &self,
+        exercise_id: Uuid,
+        kind: api::AnswerChallengeKind,
+        upload_bytes: u64,
+    ) -> MoocClientResult<AnswerProof> {
+        let mut url =
+            make_client_api_url(self, format!("exercises/{exercise_id}/answer-challenge"))?;
+        url.set_query(Some(match kind {
+            api::AnswerChallengeKind::Answer => "kind=answer",
+            api::AnswerChallengeKind::Backup => "kind=backup",
+        }));
+        let requested_at = Instant::now();
+        let challenge = self
+            .request(Method::GET, url)
+            .send_expect_json::<api::AnswerChallenge>()?;
+        answer_proof::solve(exercise_id, &challenge, requested_at, upload_bytes)
+    }
+
+    /// Stores files for an exercise under `proof`, returning the host's record of each in the
+    /// order they were sent. Only the answer that spends `proof` may name them until it is spent.
     ///
     /// Each part is keyed by a fresh client-chosen UUID, as the host's upload
     /// handler requires. That UUID is *not* the file's identity: only
@@ -403,19 +434,12 @@ impl MoocClient {
     ///
     /// Every part is typed as a tmc project archive, which is the only thing this
     /// client uploads.
-    pub fn upload_files(
-        &self,
-        exercise_id: Uuid,
-        files: &[(&str, &Path)],
-    ) -> MoocClientResult<Vec<api::AnswerFile>> {
-        self.upload_files_for(exercise_id, files, UploadFor::Submission)
-    }
-
-    fn upload_files_for(
+    fn upload_files(
         &self,
         exercise_id: Uuid,
         files: &[(&str, &Path)],
         upload_for: UploadFor,
+        proof: &AnswerProof,
     ) -> MoocClientResult<Vec<api::AnswerFile>> {
         if files.is_empty() {
             // The host rejects an empty multipart body, and there is nothing to record.
@@ -439,19 +463,16 @@ impl MoocClient {
         }
         let res = self
             .request(Method::POST, url)
+            .answer_proof(proof)
             .multipart(form)
             .transfer_timeout()
             .send_expect_json::<api::UploadedFiles>()?;
         Ok(res.data_files)
     }
 
-    /// Submits an archive as the answer to an exercise task: uploads it, then
-    /// submits a body naming the stored file.
-    ///
-    /// The host may reap an upload between the two calls, so an `upload_expired`
-    /// submit re-uploads and submits once more. Nothing above this call can
-    /// recover from it — the archive is the only input, and it is still on disk
-    /// here.
+    /// Submits an archive as the answer to an exercise task: solves a challenge, uploads the
+    /// archive, then submits a body naming the stored file. See [`Self::store_archive_answer`] for
+    /// the retries.
     pub fn submit(
         &self,
         exercise_id: Uuid,
@@ -459,18 +480,69 @@ impl MoocClient {
         task_id: Uuid,
         archive: &Path,
     ) -> MoocClientResult<ExerciseTaskSubmissionResult> {
+        self.store_archive_answer(
+            exercise_id,
+            archive,
+            api::AnswerChallengeKind::Answer,
+            UploadFor::Submission,
+            |uploaded, proof| {
+                let res = self.post_file_answer::<api::ExerciseTaskSubmissionResult>(
+                    exercise_id,
+                    slide_id,
+                    task_id,
+                    uploaded,
+                    "submit",
+                    proof,
+                )?;
+                Ok(res.into())
+            },
+        )
+    }
+
+    /// Stores `archive` as an answer of `kind`: solves a challenge, uploads the archive under it
+    /// and calls `store` with the uploads and the same proof, which the host binds together.
+    ///
+    /// Retries once under a fresh challenge on `answer_proof_stale` (the host frees the stale
+    /// challenge's uploads, so they are named again) and on `upload_expired` (uploading again, as
+    /// the host may reap an upload before the answer names it). Only this layer has the archive.
+    fn store_archive_answer<T>(
+        &self,
+        exercise_id: Uuid,
+        archive: &Path,
+        kind: api::AnswerChallengeKind,
+        upload_for: UploadFor,
+        store: impl Fn(&[api::AnswerFile], &AnswerProof) -> MoocClientResult<T>,
+    ) -> MoocClientResult<T> {
         let files = [(SUBMISSION_ARCHIVE_FILE_NAME, archive)];
-        let uploaded = self.upload_files(exercise_id, &files)?;
-        match self.submit_uploaded(exercise_id, slide_id, task_id, &uploaded) {
-            Err(error) if is_upload_expired(&error) => {
-                log::warn!(
-                    "an upload for exercise {exercise_id} expired before it could be submitted; \
-                     uploading again"
-                );
-                let uploaded = self.upload_files(exercise_id, &files)?;
-                self.submit_uploaded(exercise_id, slide_id, task_id, &uploaded)
+        let archive_bytes = std::fs::metadata(archive)
+            .map_err(|err| MoocClientError::AttachFileToForm { error: err.into() })?
+            .len();
+        let fresh_proof = || self.answer_proof(exercise_id, kind, archive_bytes);
+        let mut proof = fresh_proof()?;
+        let mut uploaded = self.upload_files(exercise_id, &files, upload_for, &proof)?;
+        let mut has_refreshed_proof = false;
+        let mut has_uploaded_again = false;
+        loop {
+            match store(&uploaded, &proof) {
+                Err(error) if is_answer_proof_stale(&error) && !has_refreshed_proof => {
+                    log::info!(
+                        "the answer challenge for exercise {exercise_id} went stale; solving a \
+                         fresh one"
+                    );
+                    has_refreshed_proof = true;
+                    proof = fresh_proof()?;
+                }
+                Err(error) if is_upload_expired(&error) && !has_uploaded_again => {
+                    log::warn!(
+                        "an upload for exercise {exercise_id} expired before the answer named \
+                         it; uploading again"
+                    );
+                    has_uploaded_again = true;
+                    proof = fresh_proof()?;
+                    uploaded = self.upload_files(exercise_id, &files, upload_for, &proof)?;
+                }
+                other => return other,
             }
-            other => other,
         }
     }
 
@@ -487,8 +559,13 @@ impl MoocClient {
         archive: &Path,
         browser_exercises: BrowserExercises,
     ) -> MoocClientResult<PasteResult> {
-        self.store_snapshot::<api::PasteResult>(exercise_id, archive, browser_exercises, "pastes")
-            .map(Into::into)
+        self.store_snapshot::<api::PasteResult>(
+            exercise_id,
+            archive,
+            browser_exercises,
+            api::AnswerChallengeKind::Answer,
+        )
+        .map(Into::into)
     }
 
     /// Stores an ungraded backup of an archive before local changes are discarded and returns
@@ -504,38 +581,34 @@ impl MoocClient {
             exercise_id,
             archive,
             browser_exercises,
-            "backups",
+            api::AnswerChallengeKind::Backup,
         )
         .map(|backup| backup.backup_id)
     }
 
-    /// Uploads `archive` for a snapshot and posts it to `exercises/{id}/{route}`, uploading again
-    /// once if the host reaped the upload first.
+    /// Stores `archive` as a paste (`Answer`) or a backup (`Backup`).
     fn store_snapshot<T: serde::de::DeserializeOwned>(
         &self,
         exercise_id: Uuid,
         archive: &Path,
         browser_exercises: BrowserExercises,
-        route: &str,
+        kind: api::AnswerChallengeKind,
     ) -> MoocClientResult<T> {
+        let route = match kind {
+            api::AnswerChallengeKind::Answer => "pastes",
+            api::AnswerChallengeKind::Backup => "backups",
+        };
         let slide = self.exercise(exercise_id)?;
         let task_id = submittable_task_id(&slide, browser_exercises)?;
-        let files = [(SUBMISSION_ARCHIVE_FILE_NAME, archive)];
-        let store = |uploaded: &[api::AnswerFile]| {
-            self.post_file_answer(exercise_id, slide.slide_id, task_id, uploaded, route)
-        };
-        let uploaded = self.upload_files_for(exercise_id, &files, UploadFor::Snapshot)?;
-        match store(&uploaded) {
-            Err(error) if is_upload_expired(&error) => {
-                log::warn!(
-                    "an upload for exercise {exercise_id} expired before its snapshot was \
-                     stored; uploading again"
-                );
-                let uploaded = self.upload_files_for(exercise_id, &files, UploadFor::Snapshot)?;
-                store(&uploaded)
-            }
-            other => other,
-        }
+        self.store_archive_answer(
+            exercise_id,
+            archive,
+            kind,
+            UploadFor::Snapshot,
+            |uploaded, proof| {
+                self.post_file_answer(exercise_id, slide.slide_id, task_id, uploaded, route, proof)
+            },
+        )
     }
 
     /// Posts a file answer naming already-stored files to `exercises/{id}/{route}`.
@@ -546,6 +619,7 @@ impl MoocClient {
         task_id: Uuid,
         uploaded: &[api::AnswerFile],
         route: &str,
+        proof: &AnswerProof,
     ) -> MoocClientResult<T> {
         let answer = file_answer(slide_id, task_id, uploaded);
         let answer = serialize::to_json_vec(&answer)
@@ -553,30 +627,9 @@ impl MoocClient {
             .map_err(Box::new)?;
         let url = make_client_api_url(self, format!("exercises/{exercise_id}/{route}"))?;
         self.request(Method::POST, url)
+            .answer_proof(proof)
             .json_body(answer)
             .send_expect_json::<T>()
-    }
-
-    /// Submits a body naming already-stored files. Split out of [`Self::submit`]
-    /// so the upload can be retried without re-entering the retry itself.
-    fn submit_uploaded(
-        &self,
-        exercise_id: Uuid,
-        slide_id: Uuid,
-        task_id: Uuid,
-        uploaded: &[api::AnswerFile],
-    ) -> MoocClientResult<ExerciseTaskSubmissionResult> {
-        let submission = file_answer(slide_id, task_id, uploaded);
-        let submission = serialize::to_json_vec(&submission)
-            .map_err(Into::into)
-            .map_err(Box::new)?;
-
-        let url = make_client_api_url(self, format!("exercises/{exercise_id}/submit"))?;
-        let res = self
-            .request(Method::POST, url)
-            .json_body(submission)
-            .send_expect_json::<api::ExerciseTaskSubmissionResult>()?;
-        Ok(res.into())
     }
 
     pub fn get_submission_grading(
@@ -679,6 +732,13 @@ struct MoocRequest {
 }
 
 impl MoocRequest {
+    fn answer_proof(mut self, proof: &AnswerProof) -> Self {
+        self.builder = self
+            .builder
+            .header(api::ANSWER_PROOF_HEADER, proof.header.as_str());
+        self
+    }
+
     fn multipart(mut self, form: Form) -> Self {
         self.builder = self.builder.multipart(form);
         self
@@ -842,12 +902,20 @@ fn is_worth_retrying(error: &MoocClientError) -> bool {
 }
 
 fn is_upload_expired(error: &MoocClientError) -> bool {
+    has_message_key(error, UPLOAD_EXPIRED_MESSAGE_KEY)
+}
+
+fn is_answer_proof_stale(error: &MoocClientError) -> bool {
+    has_message_key(error, ANSWER_PROOF_STALE_MESSAGE_KEY)
+}
+
+fn has_message_key(error: &MoocClientError, expected: &str) -> bool {
     matches!(
         error,
         MoocClientError::HttpError {
             message_key: Some(key),
             ..
-        } if key == UPLOAD_EXPIRED_MESSAGE_KEY
+        } if key == expected
     )
 }
 
@@ -1589,15 +1657,29 @@ impl From<api::PasteResult> for PasteResult {
     }
 }
 
-/// Per-exercise download progress, mirroring TMC's `ClientUpdateData`. Surfaced
-/// by the CLI as a `mooc-client-update-data` status update; `id` is a [`Uuid`]
-/// since mooc exercises are UUID-keyed.
+/// Progress of mooc operations, surfaced by the CLI as a `mooc-client-update-data` status
+/// update: per-exercise downloads, mirroring TMC's `ClientUpdateData` with a [`Uuid`] `id`, and
+/// the proof of work before an answer is sent.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(tag = "client-update-data-kind")]
 #[cfg_attr(feature = "ts-rs", derive(TS))]
 pub enum MoocClientUpdateData {
-    ExerciseDownload { id: Uuid, path: PathBuf },
+    ExerciseDownload {
+        id: Uuid,
+        path: PathBuf,
+    },
+    /// Starts the stage in which an answer's proof of work is solved, before the answer is sent;
+    /// its finish ends the solve. The frontend decides what to show from `slowdown`.
+    AnswerProof {
+        exercise_id: Uuid,
+        slowdown: AnswerSlowdown,
+        reason: Option<AnswerSlowdownReason>,
+        /// Key derivations the solve is expected to take.
+        expected_work: u32,
+        /// The expected solve time on this machine.
+        expected_seconds: f64,
+    },
 }
 
 #[cfg(test)]
@@ -2433,9 +2515,59 @@ mod test {
     /// the multipart field name — a submit naming the field name is a bug.
     const FILE_UPLOAD_ID: &str = "8f0a3c6d-2f1e-4f5b-9c7a-0d1e2f3a4b5c";
 
-    /// Mocks `POST exercises/{id}/files` returning one stored file with
-    /// [`FILE_UPLOAD_ID`], asserting the part carries a file name.
-    fn mock_upload(server: &mut Server) -> mockito::Mock {
+    /// Mocks `GET exercises/{id}/answer-challenge?kind={kind}` issuing one fresh challenge, and
+    /// returns its signature, by which [`proves`] tells the proofs apart.
+    fn mock_challenge(server: &mut Server, kind: &str) -> (mockito::Mock, String) {
+        mock_challenge_expiring_in(server, kind, 300)
+    }
+
+    fn mock_challenge_expiring_in(
+        server: &mut Server,
+        kind: &str,
+        expires_in_seconds: u32,
+    ) -> (mockito::Mock, String) {
+        let issued = answer_proof::test::issue(1, 3, 2, expires_in_seconds);
+        let signature = issued.challenge["signature"].as_str().unwrap().to_string();
+        let mock = server
+            .mock(
+                "GET",
+                format!(
+                    "/api/v0/exercise-services/client/exercises/{EXERCISE_ID}/answer-challenge"
+                )
+                .as_str(),
+            )
+            .match_query(Matcher::UrlEncoded("kind".into(), kind.into()))
+            .with_body(serde_json::to_string(&issued).unwrap())
+            .expect(1)
+            .create();
+        (mock, signature)
+    }
+
+    /// Matches a request whose [`api::ANSWER_PROOF_HEADER`] solves the challenge signed
+    /// `signature`.
+    fn proves(signature: String) -> impl Fn(&mockito::Request) -> bool + Send + Sync + 'static {
+        move |request| {
+            let Some(header) = request.header(api::ANSWER_PROOF_HEADER).first().copied() else {
+                return false;
+            };
+            use base64::Engine;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(header.as_bytes())
+            else {
+                return false;
+            };
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|payload| payload["challenge"]["signature"] == signature.as_str())
+        }
+    }
+
+    fn test_proof() -> AnswerProof {
+        let issued = answer_proof::test::issue(1, 1, 2, 300);
+        answer_proof::solve(Uuid::nil(), &issued, Instant::now(), 0).unwrap()
+    }
+
+    /// Mocks `POST exercises/{id}/files` under the challenge signed `signature`, returning one
+    /// stored file with [`FILE_UPLOAD_ID`], asserting the part carries a file name.
+    fn mock_upload(server: &mut Server, signature: &str) -> mockito::Mock {
         server
             .mock(
                 "POST",
@@ -2444,6 +2576,7 @@ mod test {
             .match_body(Matcher::Regex(
                 r#"filename="submission.tar.zst""#.to_string(),
             ))
+            .match_request(proves(signature.to_string()))
             .with_body(
                 serde_json::json!({
                     "data_files": [{
@@ -2473,6 +2606,25 @@ mod test {
         .to_string()
     }
 
+    fn stale_proof_body() -> String {
+        serde_json::json!({
+            "errors": [],
+            "message": "fetch a new challenge",
+            "message_key": ANSWER_PROOF_STALE_MESSAGE_KEY,
+            "metadata": null,
+            "type": "conflict",
+        })
+        .to_string()
+    }
+
+    fn submission_result_body() -> String {
+        serde_json::json!({
+            "task_submission_id": Uuid::new_v4(),
+            "slide_submission_id": Uuid::new_v4(),
+        })
+        .to_string()
+    }
+
     fn submit_test_archive(client: &MoocClient) -> MoocClientResult<ExerciseTaskSubmissionResult> {
         client.submit(
             Uuid::parse_str(EXERCISE_ID).unwrap(),
@@ -2489,11 +2641,13 @@ mod test {
         let client = make_client(&server);
         let task_submission_id = Uuid::new_v4();
         let slide_submission_id = Uuid::new_v4();
-        let upload = mock_upload(&mut server);
+        let (challenge, signature) = mock_challenge(&mut server, "answer");
+        let upload = mock_upload(&mut server, &signature);
         // The body must name the host's file id, not the field name the client chose.
         let submit = server
             .mock("POST", submit_path().as_str())
             .match_header("content-type", "application/json")
+            .match_request(proves(signature))
             .match_body(Matcher::Json(serde_json::json!({
                 "exercise_slide_id": SLIDE_ID,
                 "exercise_task_id": TASK_ID,
@@ -2511,6 +2665,7 @@ mod test {
 
         let result = submit_test_archive(&client).unwrap();
 
+        challenge.assert();
         upload.assert();
         submit.assert();
         assert_eq!(result.task_submission_id, task_submission_id);
@@ -2524,28 +2679,32 @@ mod test {
         init();
         let mut server = Server::new();
         let client = make_client(&server);
-        let upload = mock_upload(&mut server).expect(2);
+        // The host reaps uploads long after the first challenge expires, so the retry needs a
+        // fresh one.
+        let (first_challenge, first) = mock_challenge(&mut server, "answer");
+        let (second_challenge, second) = mock_challenge(&mut server, "answer");
+        let first_upload = mock_upload(&mut server, &first).expect(1);
+        let second_upload = mock_upload(&mut server, &second).expect(1);
         let expired = server
             .mock("POST", submit_path().as_str())
+            .match_request(proves(first))
             .with_status(422)
             .with_body(upload_expired_body())
             .expect(1)
             .create();
         let accepted = server
             .mock("POST", submit_path().as_str())
-            .with_body(
-                serde_json::json!({
-                    "task_submission_id": Uuid::new_v4(),
-                    "slide_submission_id": Uuid::new_v4(),
-                })
-                .to_string(),
-            )
+            .match_request(proves(second))
+            .with_body(submission_result_body())
             .expect(1)
             .create();
 
         submit_test_archive(&client).unwrap();
 
-        upload.assert();
+        first_challenge.assert();
+        second_challenge.assert();
+        first_upload.assert();
+        second_upload.assert();
         expired.assert();
         accepted.assert();
     }
@@ -2555,7 +2714,10 @@ mod test {
         init();
         let mut server = Server::new();
         let client = make_client(&server);
-        let upload = mock_upload(&mut server).expect(2);
+        let (_first_challenge, first) = mock_challenge(&mut server, "answer");
+        let (_second_challenge, second) = mock_challenge(&mut server, "answer");
+        let first_upload = mock_upload(&mut server, &first).expect(1);
+        let second_upload = mock_upload(&mut server, &second).expect(1);
         // Both submits expire, so there is nothing left to recover from.
         let expired = server
             .mock("POST", submit_path().as_str())
@@ -2566,7 +2728,8 @@ mod test {
 
         let err = submit_test_archive(&client).unwrap_err();
 
-        upload.assert();
+        first_upload.assert();
+        second_upload.assert();
         expired.assert();
         assert!(is_upload_expired(&err), "unexpected error: {err}");
     }
@@ -2578,7 +2741,8 @@ mod test {
         init();
         let mut server = Server::new();
         let client = make_client(&server);
-        let upload = mock_upload(&mut server).expect(1);
+        let (_challenge, signature) = mock_challenge(&mut server, "answer");
+        let upload = mock_upload(&mut server, &signature).expect(1);
         let unknown = server
             .mock("POST", submit_path().as_str())
             .with_status(422)
@@ -2605,6 +2769,79 @@ mod test {
                 ref message_key,
                 ..
             } if message_key.as_deref() == Some(UNKNOWN_UPLOAD_MESSAGE_KEY)
+        ));
+    }
+
+    #[test]
+    fn submit_solves_a_fresh_challenge_once_when_the_first_is_stale() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        let (first_challenge, first) = mock_challenge(&mut server, "answer");
+        let (second_challenge, second) = mock_challenge(&mut server, "answer");
+        // The host frees the stale challenge's uploads, so the retry names them again.
+        let upload = mock_upload(&mut server, &first).expect(1);
+        let stale = server
+            .mock("POST", submit_path().as_str())
+            .match_request(proves(first))
+            .with_status(409)
+            .with_body(stale_proof_body())
+            .expect(1)
+            .create();
+        let accepted = server
+            .mock("POST", submit_path().as_str())
+            .match_request(proves(second))
+            .with_body(submission_result_body())
+            .expect(1)
+            .create();
+
+        submit_test_archive(&client).unwrap();
+
+        first_challenge.assert();
+        second_challenge.assert();
+        upload.assert();
+        stale.assert();
+        accepted.assert();
+    }
+
+    #[test]
+    fn submit_surfaces_a_stale_challenge_when_the_fresh_one_is_stale_too() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        let (first_challenge, first) = mock_challenge(&mut server, "answer");
+        let (second_challenge, _) = mock_challenge(&mut server, "answer");
+        let _upload = mock_upload(&mut server, &first);
+        let stale = server
+            .mock("POST", submit_path().as_str())
+            .with_status(409)
+            .with_body(stale_proof_body())
+            .expect(2)
+            .create();
+
+        let error = submit_test_archive(&client).unwrap_err();
+
+        first_challenge.assert();
+        second_challenge.assert();
+        stale.assert();
+        assert!(is_answer_proof_stale(&error), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn submit_uploads_nothing_when_the_challenge_cannot_be_solved_in_time() {
+        init();
+        let mut server = Server::new();
+        let client = make_client(&server);
+        let (challenge, _) = mock_challenge_expiring_in(&mut server, "answer", 0);
+        let never = server.mock("POST", Matcher::Any).expect(0).create();
+
+        let error = submit_test_archive(&client).unwrap_err();
+
+        challenge.assert();
+        never.assert();
+        assert!(matches!(
+            *error,
+            MoocClientError::AnswerProofOutOfTime { .. }
         ));
     }
 
@@ -2645,6 +2882,8 @@ mod test {
                     ("a.tar.zst", Path::new("./tests/data/file")),
                     ("b.tar.zst", Path::new("./tests/data/file")),
                 ],
+                UploadFor::Submission,
+                &test_proof(),
             )
             .unwrap();
 
@@ -2684,6 +2923,8 @@ mod test {
             .upload_files(
                 Uuid::parse_str(EXERCISE_ID).unwrap(),
                 &[(SUBMISSION_ARCHIVE_FILE_NAME, Path::new("./tests/data/file"))],
+                UploadFor::Submission,
+                &test_proof(),
             )
             .unwrap();
 
@@ -2716,7 +2957,12 @@ mod test {
             .create();
 
         let uploaded = client
-            .upload_files(Uuid::parse_str(EXERCISE_ID).unwrap(), &[])
+            .upload_files(
+                Uuid::parse_str(EXERCISE_ID).unwrap(),
+                &[],
+                UploadFor::Submission,
+                &test_proof(),
+            )
             .unwrap();
 
         assert!(uploaded.is_empty());
@@ -2761,6 +3007,7 @@ mod test {
                 .to_string(),
             )
             .create();
+        let _challenge = mock_challenge(&mut server, "answer");
         server
             .mock(
                 "POST",
@@ -2897,6 +3144,7 @@ mod test {
         let exercise_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
         let task_id = "816ac03a-a713-4804-9ea6-3eb5e278ec2b";
         mock_browser_only_exercise(&mut server, exercise_id, task_id);
+        let _challenge = mock_challenge(&mut server, "answer");
         server
             .mock(
                 "POST",
@@ -3104,14 +3352,16 @@ mod test {
         format!("/api/v0/exercise-services/client/exercises/{EXERCISE_ID}/{route}")
     }
 
-    /// Mocks the `?for=snapshot` upload, returning one stored file with [`FILE_UPLOAD_ID`].
-    fn mock_snapshot_upload(server: &mut Server) -> mockito::Mock {
+    /// Mocks the `?for=snapshot` upload under the challenge signed `signature`, returning one
+    /// stored file with [`FILE_UPLOAD_ID`].
+    fn mock_snapshot_upload(server: &mut Server, signature: &str) -> mockito::Mock {
         server
             .mock(
                 "POST",
                 format!("/api/v0/exercise-services/client/exercises/{EXERCISE_ID}/files").as_str(),
             )
             .match_query(Matcher::UrlEncoded("for".into(), "snapshot".into()))
+            .match_request(proves(signature.to_string()))
             .with_body(
                 serde_json::json!({
                     "data_files": [{
@@ -3133,10 +3383,12 @@ mod test {
         let client = make_client(&server);
         let backup_id = Uuid::new_v4();
         mock_editor_exercise(&mut server);
-        let upload = mock_snapshot_upload(&mut server);
+        let (challenge, signature) = mock_challenge(&mut server, "backup");
+        let upload = mock_snapshot_upload(&mut server, &signature);
         let backup = server
             .mock("POST", snapshot_route_path("backups").as_str())
             .match_header("content-type", "application/json")
+            .match_request(proves(signature))
             .match_body(Matcher::Json(serde_json::json!({
                 "exercise_slide_id": SLIDE_ID,
                 "exercise_task_id": TASK_ID,
@@ -3155,6 +3407,7 @@ mod test {
             .unwrap();
 
         assert_eq!(stored, backup_id);
+        challenge.assert();
         upload.assert();
         backup.assert();
     }
@@ -3165,9 +3418,11 @@ mod test {
         let mut server = Server::new();
         let client = make_client(&server);
         mock_editor_exercise(&mut server);
-        let upload = mock_snapshot_upload(&mut server);
+        let (challenge, signature) = mock_challenge(&mut server, "answer");
+        let upload = mock_snapshot_upload(&mut server, &signature);
         let paste = server
             .mock("POST", snapshot_route_path("pastes").as_str())
+            .match_request(proves(signature))
             .match_body(Matcher::Json(serde_json::json!({
                 "exercise_slide_id": SLIDE_ID,
                 "exercise_task_id": TASK_ID,
@@ -3192,6 +3447,7 @@ mod test {
             result.paste_url,
             "http://example.com/shared-submissions/abc"
         );
+        challenge.assert();
         upload.assert();
         paste.assert();
     }
@@ -3202,7 +3458,8 @@ mod test {
         let mut server = Server::new();
         let client = make_client(&server);
         mock_editor_exercise(&mut server);
-        let upload = mock_snapshot_upload(&mut server).expect(2);
+        let (_challenge, signature) = mock_challenge(&mut server, "answer");
+        let upload = mock_snapshot_upload(&mut server, &signature).expect(2);
         server
             .mock("POST", snapshot_route_path("pastes").as_str())
             .with_status(422)
