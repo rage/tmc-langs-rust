@@ -1522,7 +1522,18 @@ fn mooc_logged_in(client_name: &str, root_url: &url::Url, client_id: &str) -> Re
             data: None,
         }))
     };
-    let Some(credentials) = tmc_langs::MoocCredentials::load(client_name)? else {
+    // Refreshing up front spares `me` a 401 and a retry once the access token has expired.
+    let credentials = match tmc_langs::MoocCredentials::load_valid(client_name, root_url, client_id)
+    {
+        Ok(credentials) => credentials,
+        Err(e @ tmc_langs::LangsError::DeserializeCredentials(..)) => return Err(e.into()),
+        // A transient refresh failure must not read as logged out.
+        Err(e) => {
+            log::warn!("could not refresh the mooc token: {e}");
+            tmc_langs::MoocCredentials::load(client_name)?
+        }
+    };
+    let Some(credentials) = credentials else {
         return Ok(not_logged_in());
     };
 
@@ -1605,9 +1616,22 @@ fn run_mooc_inner(
             CliOutput::finished_with_data("fetched course", DataKind::MoocCourse(course))
         }
         MoocCommand::CourseData { course_id } => {
-            let course = auth.call(client, |c| c.course(course_id))?;
-            let slides = auth.call(client, |c| c.course_exercises(course_id))?;
-            let progress = auth.call(client, |c| c.course_progress(course_id))?;
+            let (course, slides, progress) = std::thread::scope(|scope| {
+                let slides = scope.spawn(|| auth.call(client, |c| c.course_exercises(course_id)));
+                let progress = scope.spawn(|| auth.call(client, |c| c.course_progress(course_id)));
+                let course = auth.call(client, |c| c.course(course_id));
+                (
+                    course,
+                    slides
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    progress
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                )
+            });
+            // Reported in request order, as the serial calls would have.
+            let (course, slides, progress) = (course?, slides?, progress?);
             CliOutput::finished_with_data(
                 "fetched course data",
                 DataKind::MoocCombinedCourseData(Box::new(CombinedMoocCourseData {
@@ -1801,17 +1825,32 @@ fn run_mooc_inner(
     Ok(output)
 }
 
-/// Grading-poll interval and overall wait bound, overridable via env vars so tests
-/// need not sleep real seconds. The bound keeps a blocking submit from waiting forever.
-fn mooc_poll_config() -> (Duration, Duration) {
+/// Grading-poll interval override and overall wait bound, overridable via env vars so
+/// tests need not sleep real seconds. The bound keeps a blocking submit from waiting forever.
+/// `None` interval means the default backoff schedule.
+fn mooc_poll_config() -> (Option<Duration>, Duration) {
     fn millis(var: &str, default: u64, min: u64) -> Duration {
         Duration::from_millis(parse_poll_millis(var, env::var(var).ok(), default, min))
     }
+    const INTERVAL_VAR: &str = "TMC_LANGS_MOOC_POLL_INTERVAL_MS";
     (
         // Floored so a `0` can't busy-loop.
-        millis("TMC_LANGS_MOOC_POLL_INTERVAL_MS", 2000, 10),
+        env::var_os(INTERVAL_VAR).map(|_| millis(INTERVAL_VAR, 2000, 10)),
         millis("TMC_LANGS_MOOC_POLL_TIMEOUT_MS", 180_000, 0),
     )
+}
+
+/// Delay before the next grading poll: grading usually finishes within a few seconds, so
+/// poll fast at first and back off to the ceiling. `fixed` (the user's interval) wins as is.
+fn grading_poll_delay(elapsed: Duration, fixed: Option<Duration>) -> Duration {
+    if let Some(fixed) = fixed {
+        return fixed;
+    }
+    match elapsed.as_secs() {
+        0..=4 => Duration::from_millis(500),
+        5..=14 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
 }
 
 /// Parses a poll-knob millisecond value. `None` yields `default`; a valid value
@@ -1893,7 +1932,8 @@ fn wait_for_mooc_grading(
     auth: &tmc_langs::MoocAuth,
     submission_id: Uuid,
 ) -> Result<mooc::ExerciseTaskSubmissionStatus> {
-    let (interval, timeout) = mooc_poll_config();
+    let (fixed_interval, timeout) = mooc_poll_config();
+    let started = Instant::now();
     progress_reporter::start_stage::<()>(1, "Waiting for grading".to_string(), None);
     let deadline = Instant::now() + timeout;
     let mut last_message: Option<String> = None;
@@ -1938,7 +1978,7 @@ fn wait_for_mooc_grading(
                 );
             }
         }
-        thread::sleep(interval);
+        thread::sleep(grading_poll_delay(started.elapsed(), fixed_interval));
     }
 }
 
@@ -2219,6 +2259,26 @@ mod test {
             "submission-too-large"
         );
         assert_eq!(find_submission_size_limit(&error), None);
+    }
+
+    #[test]
+    fn grading_poll_delay_backs_off() {
+        let delay = |secs| grading_poll_delay(Duration::from_secs(secs), None);
+        assert_eq!(delay(0), Duration::from_millis(500));
+        assert_eq!(delay(4), Duration::from_millis(500));
+        assert_eq!(delay(5), Duration::from_secs(1));
+        assert_eq!(delay(14), Duration::from_secs(1));
+        assert_eq!(delay(15), Duration::from_secs(2));
+        assert_eq!(delay(120), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn grading_poll_delay_honors_fixed_interval() {
+        let fixed = Some(Duration::from_millis(30));
+        assert_eq!(
+            grading_poll_delay(Duration::from_secs(100), fixed),
+            Duration::from_millis(30)
+        );
     }
 
     #[test]

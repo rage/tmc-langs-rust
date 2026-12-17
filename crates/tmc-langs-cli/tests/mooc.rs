@@ -387,6 +387,39 @@ fn mooc_transient_refresh_failure_keeps_credentials_and_reports_server_error() {
 }
 
 #[test]
+fn mooc_course_data_reports_the_course_error_when_every_request_fails() {
+    let mut server = mockito::Server::new();
+    let course_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
+    let base = format!("/api/v0/exercise-services/client/courses/{course_id}");
+    let _course = server
+        .mock("GET", base.as_str())
+        .with_status(404)
+        .with_body(r#"{"message":"not found","message_key":"not_found"}"#)
+        .create();
+    let _slides = server
+        .mock("GET", format!("{base}/exercises").as_str())
+        .with_status(500)
+        .create();
+    let _progress = server
+        .mock("GET", format!("{base}/progress").as_str())
+        .with_status(500)
+        .create();
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let projects_dir = tempfile::tempdir().unwrap();
+    write_test_credentials(config_dir.path());
+    let error = run_mooc_in_expect_error(
+        &server,
+        &["course-data", "--course-id", course_id],
+        config_dir.path(),
+        projects_dir.path(),
+    );
+
+    assert_http_status(&error, Some(404));
+    assert_error_kind(error, "not-found");
+}
+
+#[test]
 fn mooc_404_reports_not_found_with_its_status() {
     let mut server = mockito::Server::new();
     let course_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
@@ -4230,6 +4263,73 @@ fn mooc_logged_in_with_rejected_credentials_reports_not_logged_in() {
     assert!(matches!(data.result, OutputResult::NotLoggedIn));
     assert!(data.data.is_none());
     assert!(!credentials.exists(), "rejected credentials were kept");
+}
+
+#[test]
+fn mooc_logged_in_refreshes_an_expired_token_before_asking_who_it_is() {
+    let mut server = mockito::Server::new();
+    let refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_body(
+            serde_json::json!({
+                "access_token": "fresh-access", "refresh_token": "fresh-refresh",
+                "token_type": "bearer", "expires_in": 3600, "scope": "exercise-services"
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let me = mock_current_user(&mut server, "fresh-access");
+    let config_dir = tempfile::tempdir().unwrap();
+    write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    refresh.assert();
+    me.assert();
+    assert!(matches!(output_data(output).result, OutputResult::LoggedIn));
+}
+
+#[test]
+fn mooc_logged_in_with_a_transient_refresh_failure_still_reports_logged_in() {
+    let mut server = mockito::Server::new();
+    let _refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_status(503)
+        .expect_at_least(1)
+        .create();
+    let _me = server
+        .mock("GET", "/api/v0/exercise-services/client/me")
+        .with_status(503)
+        .create();
+    let config_dir = tempfile::tempdir().unwrap();
+    let credentials = write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    assert!(matches!(output_data(output).result, OutputResult::LoggedIn));
+    assert!(
+        credentials.exists(),
+        "a transient failure removed the login"
+    );
+}
+
+#[test]
+fn mooc_logged_in_with_a_rejected_refresh_token_reports_not_logged_in() {
+    let mut server = mockito::Server::new();
+    let _refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_status(400)
+        .with_body(r#"{"error":"invalid_grant"}"#)
+        .expect(1)
+        .create();
+    let config_dir = tempfile::tempdir().unwrap();
+    let credentials = write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    assert!(matches!(
+        output_data(output).result,
+        OutputResult::NotLoggedIn
+    ));
+    assert!(!credentials.exists());
 }
 
 /// `logged-in` answers a boolean question, so the credential must not ride
