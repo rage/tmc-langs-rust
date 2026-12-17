@@ -1034,8 +1034,9 @@ struct PlannedMoocDownload {
     target: PathBuf,
 }
 
-/// Mirrors the TMC path's download thread count.
-const MOOC_DOWNLOAD_THREADS: usize = 4;
+/// Each download is a redirect plus a storage fetch, so it is latency-bound and
+/// worth more threads than the TMC path's.
+const MOOC_DOWNLOAD_THREADS: usize = 8;
 
 /// Downloads and extracts each planned exercise, a few at a time; results are in plan order.
 fn download_mooc_archives_in_parallel(
