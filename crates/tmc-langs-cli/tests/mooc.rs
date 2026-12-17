@@ -387,6 +387,39 @@ fn mooc_transient_refresh_failure_keeps_credentials_and_reports_server_error() {
 }
 
 #[test]
+fn mooc_course_data_reports_the_course_error_when_every_request_fails() {
+    let mut server = mockito::Server::new();
+    let course_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
+    let base = format!("/api/v0/exercise-services/client/courses/{course_id}");
+    let _course = server
+        .mock("GET", base.as_str())
+        .with_status(404)
+        .with_body(r#"{"message":"not found","message_key":"not_found"}"#)
+        .create();
+    let _slides = server
+        .mock("GET", format!("{base}/exercises").as_str())
+        .with_status(500)
+        .create();
+    let _progress = server
+        .mock("GET", format!("{base}/progress").as_str())
+        .with_status(500)
+        .create();
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let projects_dir = tempfile::tempdir().unwrap();
+    write_test_credentials(config_dir.path());
+    let error = run_mooc_in_expect_error(
+        &server,
+        &["course-data", "--course-id", course_id],
+        config_dir.path(),
+        projects_dir.path(),
+    );
+
+    assert_http_status(&error, Some(404));
+    assert_error_kind(error, "not-found");
+}
+
+#[test]
 fn mooc_404_reports_not_found_with_its_status() {
     let mut server = mockito::Server::new();
     let course_id = "df5ee6c1-57d1-43b6-b39e-5d72119edb5f";
