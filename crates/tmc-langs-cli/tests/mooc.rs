@@ -4232,6 +4232,73 @@ fn mooc_logged_in_with_rejected_credentials_reports_not_logged_in() {
     assert!(!credentials.exists(), "rejected credentials were kept");
 }
 
+#[test]
+fn mooc_logged_in_refreshes_an_expired_token_before_asking_who_it_is() {
+    let mut server = mockito::Server::new();
+    let refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_body(
+            serde_json::json!({
+                "access_token": "fresh-access", "refresh_token": "fresh-refresh",
+                "token_type": "bearer", "expires_in": 3600, "scope": "exercise-services"
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let me = mock_current_user(&mut server, "fresh-access");
+    let config_dir = tempfile::tempdir().unwrap();
+    write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    refresh.assert();
+    me.assert();
+    assert!(matches!(output_data(output).result, OutputResult::LoggedIn));
+}
+
+#[test]
+fn mooc_logged_in_with_a_transient_refresh_failure_still_reports_logged_in() {
+    let mut server = mockito::Server::new();
+    let _refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_status(503)
+        .expect_at_least(1)
+        .create();
+    let _me = server
+        .mock("GET", "/api/v0/exercise-services/client/me")
+        .with_status(503)
+        .create();
+    let config_dir = tempfile::tempdir().unwrap();
+    let credentials = write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    assert!(matches!(output_data(output).result, OutputResult::LoggedIn));
+    assert!(
+        credentials.exists(),
+        "a transient failure removed the login"
+    );
+}
+
+#[test]
+fn mooc_logged_in_with_a_rejected_refresh_token_reports_not_logged_in() {
+    let mut server = mockito::Server::new();
+    let _refresh = server
+        .mock("POST", "/api/v0/main-frontend/oauth/token")
+        .with_status(400)
+        .with_body(r#"{"error":"invalid_grant"}"#)
+        .expect(1)
+        .create();
+    let config_dir = tempfile::tempdir().unwrap();
+    let credentials = write_expired_refreshable_credentials(config_dir.path());
+
+    let output = run_mooc_logged_in(&server, config_dir.path()).unwrap();
+    assert!(matches!(
+        output_data(output).result,
+        OutputResult::NotLoggedIn
+    ));
+    assert!(!credentials.exists());
+}
+
 /// `logged-in` answers a boolean question, so the credential must not ride
 /// along in the payload: it would reach the client's heap and its logs, and the
 /// refresh token there is the long-lived one.
