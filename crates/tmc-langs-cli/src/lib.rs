@@ -1522,7 +1522,18 @@ fn mooc_logged_in(client_name: &str, root_url: &url::Url, client_id: &str) -> Re
             data: None,
         }))
     };
-    let Some(credentials) = tmc_langs::MoocCredentials::load(client_name)? else {
+    // Refreshing up front spares `me` a 401 and a retry once the access token has expired.
+    let credentials = match tmc_langs::MoocCredentials::load_valid(client_name, root_url, client_id)
+    {
+        Ok(credentials) => credentials,
+        // A transient refresh failure must not read as logged out.
+        Err(e) if !matches!(e, tmc_langs::LangsError::DeserializeCredentials(..)) => {
+            log::warn!("could not refresh the mooc token: {e}");
+            tmc_langs::MoocCredentials::load(client_name)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(credentials) = credentials else {
         return Ok(not_logged_in());
     };
 
