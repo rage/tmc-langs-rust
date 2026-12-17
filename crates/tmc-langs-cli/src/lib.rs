@@ -1616,9 +1616,22 @@ fn run_mooc_inner(
             CliOutput::finished_with_data("fetched course", DataKind::MoocCourse(course))
         }
         MoocCommand::CourseData { course_id } => {
-            let course = auth.call(client, |c| c.course(course_id))?;
-            let slides = auth.call(client, |c| c.course_exercises(course_id))?;
-            let progress = auth.call(client, |c| c.course_progress(course_id))?;
+            let (course, slides, progress) = std::thread::scope(|scope| {
+                let slides = scope.spawn(|| auth.call(client, |c| c.course_exercises(course_id)));
+                let progress = scope.spawn(|| auth.call(client, |c| c.course_progress(course_id)));
+                let course = auth.call(client, |c| c.course(course_id));
+                (
+                    course,
+                    slides
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    progress
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                )
+            });
+            // Reported in request order, as the serial calls would have.
+            let (course, slides, progress) = (course?, slides?, progress?);
             CliOutput::finished_with_data(
                 "fetched course data",
                 DataKind::MoocCombinedCourseData(Box::new(CombinedMoocCourseData {
